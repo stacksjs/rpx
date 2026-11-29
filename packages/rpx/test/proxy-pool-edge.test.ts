@@ -142,12 +142,14 @@ describe('pooled transport — response framing edge cases', () => {
     const o204 = origin(s => s.write('HTTP/1.1 204 No Content\r\n\r\n'))
     const r204 = await call(o204.hostPort)
     expect(r204.status).toBe(204)
+    expect(r204.headers.get('content-length')).toBeNull()
     expect(await r204.text()).toBe('')
 
-    const o304 = origin(s => s.write('HTTP/1.1 304 Not Modified\r\nETag: "abc"\r\n\r\n'))
+    const o304 = origin(s => s.write('HTTP/1.1 304 Not Modified\r\nETag: "abc"\r\nContent-Length: 1234\r\n\r\n'))
     const r304 = await call(o304.hostPort)
     expect(r304.status).toBe(304)
     expect(r304.headers.get('etag')).toBe('"abc"')
+    expect(r304.headers.get('content-length')).toBe('1234')
     expect(await r304.text()).toBe('')
   })
 

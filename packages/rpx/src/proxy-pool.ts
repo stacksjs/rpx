@@ -1025,6 +1025,10 @@ async function readResponse(
   const responseHeaders = head.headers
 
   if (isBodyless(head.status, isHead)) {
+    // HEAD and 304 can advertise the selected representation's length even
+    // though neither response carries those bytes. 204 forbids the header.
+    if (head.status !== 204 && head.contentLength >= 0)
+      responseHeaders.push(['content-length', String(head.contentLength)])
     finishConn(pool, conn, head.closeConn)
     return new Response(null, { status: head.status, headers: responseHeaders })
   }
