@@ -1,5 +1,19 @@
 # Changelog
 
+[Compare changes](https://github.com/stacksjs/rpx/compare/v0.11.64...v0.11.65)
+
+## 🐛 Bug Fixes
+
+- **proxy-pool**: preserve bodyless representation length ([40e7cc7](https://github.com/stacksjs/rpx/commit/40e7cc7)) _(by Chris <chris@stacksjs.com>)_
+
+## 🔧 Chores
+
+- release v0.11.65 ([b7f68a3](https://github.com/stacksjs/rpx/commit/b7f68a3)) _(by Chris <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris <chris@stacksjs.com>_
+
 [Compare changes](https://github.com/stacksjs/rpx/compare/v0.11.63...v0.11.64)
 
 ## 🐛 Bug Fixes
