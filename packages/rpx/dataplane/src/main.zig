@@ -18,6 +18,7 @@
 //! lives on `Stream.Writer.sendFile`).
 const std = @import("std");
 const http = @import("http");
+const body_spool = @import("body_spool");
 const build_options = @import("build_options");
 const waf_engine = @import("waf_hook");
 const tls_hook = @import("tls_hook");
@@ -26,6 +27,10 @@ const net = std.Io.net;
 /// True once a TLS cert/key has been loaded; every accepted connection is then
 /// TLS-terminated before HTTP handling. Set once in `main`, read-only after.
 var tls_active: bool = false;
+/// Spooling and upload-scanning configuration, set once in `main`.
+var spool_config: body_spool.Config = .{};
+/// Lock-free dataplane metrics for spooled, scanned, and refused requests.
+var spool_metrics: body_spool.Metrics = .{};
 
 const BUF_SIZE: usize = 64 * 1024;
 /// Cap on the request-head bytes we buffer for inspection before forwarding.
@@ -62,7 +67,31 @@ pub fn main(init: std.process.Init) !void {
         // Data files referenced by @pmFromFile resolve relative to the rules
         // file's directory (SecDataDir semantics).
         const data_dir = std.fs.path.dirname(path) orelse ".";
-        if (!waf_engine.init(rules, data_dir)) fatal("rules failed to compile (run `zig-waf validate` for diagnostics)");
+        if (!waf_engine.init(io, rules, data_dir)) fatal("rules failed to compile (run `zig-waf validate` for diagnostics)");
+    }
+
+    // Optional spooling / upload-inspection CLI overrides.
+    {
+        var flag_scan = std.process.Args.Iterator.init(init.minimal.args);
+        while (flag_scan.next()) |arg| {
+            if (std.mem.eql(u8, arg, "--max-body-bytes")) {
+                if (flag_scan.next()) |v| {
+                    spool_config.max_body_bytes = std.fmt.parseInt(u64, v, 10) catch fatal("invalid --max-body-bytes");
+                }
+            } else if (std.mem.eql(u8, arg, "--spool-dir")) {
+                if (flag_scan.next()) |v| spool_config.spool_dir = v;
+            } else if (std.mem.eql(u8, arg, "--over-limit")) {
+                if (flag_scan.next()) |v| {
+                    if (std.mem.eql(u8, v, "reject")) {
+                        spool_config.over_limit_policy = .reject;
+                    } else if (std.mem.eql(u8, v, "stream")) {
+                        spool_config.over_limit_policy = .stream;
+                    } else {
+                        fatal("invalid --over-limit (expected reject or stream)");
+                    }
+                }
+            }
+        }
     }
 
     // Optional TLS termination: `--tls-cert <abs.pem> --tls-key <abs.pem>` (only
@@ -278,29 +307,78 @@ fn handleExchange(
         return .stream; // unparsable head — forward transparently
     };
 
-    var req_forward: []const u8 = req_prefix.bytes;
-    var req_body: []const u8 = &.{};
+    const ClientSourceCtx = struct {
+        io: std.Io,
+        client: Client,
+        fn read(ctx: *anyopaque, buf: []u8) usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.client.readSome(self.io, buf);
+        }
+    };
+    var client_src = ClientSourceCtx{ .io = io, .client = client };
+    const source = body_spool.ByteSource{ .context = &client_src, .readFn = ClientSourceCtx.read };
+
+    var spooled_opt: ?body_spool.SpooledBody = null;
+    defer if (spooled_opt) |*sb| sb.deinit();
+
     var req_body_buffered = false;
-    if (readBody(io, client, req_head, req_prefix.bytes, body_buf)) |buffered| {
-        req_forward = buffered.forward;
-        req_body = buffered.body;
-        req_body_buffered = true;
+    var req_streams = isUpgrade(req_head);
+    if (!req_streams) {
+        switch (body_spool.readRequestBody(io, source, req_head, req_prefix.bytes, body_buf, spool_config, &spool_metrics)) {
+            .ready => |sb| {
+                spooled_opt = sb;
+                req_body_buffered = true;
+            },
+            .over_limit => {
+                sendPayloadTooLarge(io, client);
+                return .close;
+            },
+            .bad_request => {
+                sendBadRequest(io, client);
+                return .close;
+            },
+            .passthrough_stream => {
+                req_streams = true;
+            },
+            .io_error => return .close,
+        }
     }
 
-    if (inspector.inspectRequest(req_head, req_body)) {
-        sendForbidden(io, client);
-        return .close;
+    if (spooled_opt) |*sb| {
+        if (sb.decodedLen() > 0 and body_spool.scanBody(io, sb, &spool_metrics)) {
+            sendForbidden(io, client);
+            return .close;
+        }
+        const waf_blocked = switch (sb.storage) {
+            .in_memory => |m| inspector.inspectRequest(req_head, m.decoded),
+            .spooled => |*s| inspector.inspectSpooledRequest(req_head, s.decodedPath()),
+        };
+        if (waf_blocked) {
+            sendForbidden(io, client);
+            return .close;
+        }
+    } else {
+        if (inspector.inspectRequest(req_head, &.{})) {
+            sendForbidden(io, client);
+            return .close;
+        }
     }
 
     // Snapshot what we need from the request head before its buffers are reused.
     const req_wants_close = wantsClose(req_head.header("connection"), req_head.version);
-    const req_streams = isUpgrade(req_head) or (!req_body_buffered and requestHasBody(req_head));
+    req_streams = req_streams or (!req_body_buffered and requestHasBody(req_head));
 
     {
         var out = upstream.writer(io, &.{});
-        forwardRequest(&out.interface, req_forward, req_head, peer) catch return .close;
+        if (spooled_opt) |*sb| {
+            // Forward head (with clean X-Forwarded-* headers) followed by exact wire body bytes.
+            forwardRequest(&out.interface, req_prefix.bytes[0..req_head.head_len], req_head, peer) catch return .close;
+            sb.writeWireTo(&out.interface) catch return .close;
+        } else {
+            forwardRequest(&out.interface, req_prefix.bytes, req_head, peer) catch return .close;
+        }
     }
-    if (req_streams) return .stream; // request body we couldn't buffer — pump the rest
+    if (req_streams) return .stream; // upgrade or opt-in over-limit stream: pump the rest
 
     // --- response (reuses head_buf / storage / body_buf) ---
     const resp_prefix = readResponseHead(io, upstream, head_buf, storage);
@@ -623,7 +701,7 @@ fn formatIp4(buf: []u8, octets: [4]u8) ?[]const u8 {
     }) catch null;
 }
 
-/// Write a minimal 403 response to a blocked client. Best-effort — errors are
+/// Write a minimal 403 response to a blocked client. Best-effort -- errors are
 /// ignored since the connection is being dropped anyway.
 fn sendForbidden(io: std.Io, client: Client) void {
     const response =
@@ -633,6 +711,28 @@ fn sendForbidden(io: std.Io, client: Client) void {
         "Connection: close\r\n" ++
         "\r\n" ++
         "Forbidden\n";
+    _ = client.writeAll(io, response);
+}
+
+fn sendPayloadTooLarge(io: std.Io, client: Client) void {
+    const response =
+        "HTTP/1.1 413 Payload Too Large\r\n" ++
+        "Content-Type: text/plain\r\n" ++
+        "Content-Length: 18\r\n" ++
+        "Connection: close\r\n" ++
+        "\r\n" ++
+        "Payload Too Large\n";
+    _ = client.writeAll(io, response);
+}
+
+fn sendBadRequest(io: std.Io, client: Client) void {
+    const response =
+        "HTTP/1.1 400 Bad Request\r\n" ++
+        "Content-Type: text/plain\r\n" ++
+        "Content-Length: 12\r\n" ++
+        "Connection: close\r\n" ++
+        "\r\n" ++
+        "Bad Request\n";
     _ = client.writeAll(io, response);
 }
 

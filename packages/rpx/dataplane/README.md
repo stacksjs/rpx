@@ -99,8 +99,14 @@ processors — URL-encoded / JSON / multipart / XML — into `ARGS_POST` etc.),
 then the **response** phases: the origin's response head and, when it is
 Content-Length-framed and within the 128 KB cap, its body are buffered and run
 through the response-headers and response-body phases (e.g. CRS data-leakage
-rules), replacing the response with `403` on an enforced intervention. Larger,
-chunked, or close-framed bodies stream through with only their head inspected.
+rules), replacing the response with `403` on an enforced intervention. Larger, chunked, or close-framed bodies are now handled by `src/body_spool.zig`:
+
+- Bodies up to `128 KiB` remain in-memory in a reused stack buffer with zero heap allocation.
+- Bodies past `128 KiB` (up to `--max-body-bytes`, default `64 MiB`) spill to temporary files in `--spool-dir` (`/tmp` default) in fixed `64 KiB` chunks so dataplane memory stays flat under concurrent large uploads.
+- `Transfer-Encoding: chunked` bodies are decoded incrementally for inspection while exact wire bytes are preserved so clean uploads forward byte-identical.
+- Ambiguous `Transfer-Encoding` + `Content-Length` or close-framed request bodies are refused with `400 Bad Request`.
+- Bodies exceeding `--max-body-bytes` are refused with `413 Payload Too Large` by default (`--over-limit reject`, overridable per site with `--over-limit stream`).
+- `@inspectFile` is registered through `zig_waf_register_operator` (with a default upload-scanning ruleset in `rules/guardian-uploads.conf`), streaming spooled uploads in `64 KiB` overlap windows and tracking atomic `spooled_requests`, `spooled_bytes`, `scanned_uploads`, `infected_refused`, `over_limit_refused`, and `chunked_decoded` metrics.
 **Every** request on a keep-alive connection is inspected (each gets a fresh WAF
 transaction), so follow-up requests cannot bypass the WAF; a message we cannot
 delimit (chunked, close-framed, oversize, or an `Upgrade`/WebSocket tunnel)

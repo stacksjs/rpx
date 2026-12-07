@@ -25,9 +25,16 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    const body_spool = b.createModule(.{
+        .root_source_file = b.path("src/body_spool.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    body_spool.addImport("http", http);
+
     // The WAF hook is a module resolved to the real engine (with libc + linked
     // static libraries) or the no-op stand-in, depending on -Dwaf.
-    const waf_hook = wafHookModule(b, target, optimize, http, waf_root);
+    const waf_hook = wafHookModule(b, target, optimize, http, body_spool, waf_root);
     const tls_hook = tlsHookModule(b, target, optimize, tls_root);
 
     const exe_module = b.createModule(.{
@@ -37,6 +44,7 @@ pub fn build(b: *std.Build) void {
     });
     exe_module.addOptions("build_options", options);
     exe_module.addImport("http", http);
+    exe_module.addImport("body_spool", body_spool);
     exe_module.addImport("waf_hook", waf_hook);
     exe_module.addImport("tls_hook", tls_hook);
     if (waf_root != null) exe_module.link_libc = true;
@@ -61,7 +69,8 @@ pub fn build(b: *std.Build) void {
     });
     test_module.addOptions("build_options", test_options);
     test_module.addImport("http", http);
-    test_module.addImport("waf_hook", wafHookModule(b, target, optimize, http, null));
+    test_module.addImport("body_spool", body_spool);
+    test_module.addImport("waf_hook", wafHookModule(b, target, optimize, http, body_spool, null));
     test_module.addImport("tls_hook", tlsHookModule(b, target, optimize, null));
     const tests = b.addTest(.{ .root_module = test_module });
     const run_tests = b.addRunArtifact(tests);
@@ -69,9 +78,13 @@ pub fn build(b: *std.Build) void {
     const http_tests = b.addTest(.{ .root_module = http });
     const run_http_tests = b.addRunArtifact(http_tests);
 
+    const spool_tests = b.addTest(.{ .root_module = body_spool });
+    const run_spool_tests = b.addRunArtifact(spool_tests);
+
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);
     test_step.dependOn(&run_http_tests.step);
+    test_step.dependOn(&run_spool_tests.step);
 }
 
 /// Build the `waf_hook` module: the real zig-waf engine (linked over the C ABI)
@@ -81,6 +94,7 @@ fn wafHookModule(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     http: *std.Build.Module,
+    body_spool: *std.Build.Module,
     waf_root: ?[]const u8,
 ) *std.Build.Module {
     const root = waf_root orelse {
@@ -109,6 +123,7 @@ fn wafHookModule(
         .link_libc = true,
     });
     module.addImport("http", http);
+    module.addImport("body_spool", body_spool);
     module.addImport("waf_c", waf_c);
     module.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ root, "zig-out", "lib", "libzig-waf.a" }) });
     module.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ root, "pantry", "openldap.org", "liblmdb", "v0.9.35", "lib", "liblmdb.a" }) });

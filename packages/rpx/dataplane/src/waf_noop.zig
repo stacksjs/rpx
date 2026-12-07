@@ -2,9 +2,10 @@
 //! Same interface as `waf_engine.zig`, but every call is a no-op so the
 //! dataplane is a plain proxy with zero zig-waf dependency.
 
+const std = @import("std");
 const http = @import("http");
 
-pub fn init(_: []const u8, _: []const u8) bool {
+pub fn init(_: std.Io, _: []const u8, _: []const u8) bool {
     return false;
 }
 
@@ -17,6 +18,10 @@ pub const Inspector = struct {
     pub fn deinit(_: *Inspector) void {}
 
     pub fn inspectRequest(_: *Inspector, _: http.RequestHead, _: []const u8) bool {
+        return false;
+    }
+
+    pub fn inspectSpooledRequest(_: *Inspector, _: http.RequestHead, _: []const u8) bool {
         return false;
     }
 
