@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test'
 import * as hostsModule from '../src/hosts'
-import { dropStaleRpxHostsLines, filterRpxHostsEntries, hostsLineMapsHost, isLoopbackDevelopmentHost, parseHostsLine } from '../src/hosts'
+import { dropStaleRpxHostsLines, filterRpxHostsEntries, hostsLineMapsHost, isLoopbackDevelopmentHost, isValidHostsHostname, parseHostsLine } from '../src/hosts'
 
 describe('isLoopbackDevelopmentHost', () => {
   it('treats RFC 6761 .localhost names as loopback dev hosts', () => {
@@ -226,5 +226,22 @@ describe('dropStaleRpxHostsLines', () => {
     const { content: next, removed } = dropStaleRpxHostsLines(content, isAlive)
     expect(removed).toEqual([])
     expect(next).toBe(content)
+  })
+})
+
+describe('hosts hardening', () => {
+  it('validates hostnames against newline, whitespace, and comment injection', () => {
+    expect(isValidHostsHostname('app.example.test')).toBe(true)
+    expect(isValidHostsHostname('bad.test\n127.0.0.1 evil.com')).toBe(false)
+    expect(isValidHostsHostname('bad.test # comment')).toBe(false)
+    expect(isValidHostsHostname('-leading.test')).toBe(false)
+  })
+
+  it('matches hostnames case-insensitively and preserves sibling hosts on multi-host lines', () => {
+    expect(hostsLineMapsHost('127.0.0.1 Example.Test', 'example.test')).toBe(true)
+    const content = '127.0.0.1 a.test b.test # rpx:pid=42\n'
+    const { content: next, removed } = filterRpxHostsEntries(content, ['A.TEST'])
+    expect(removed).toEqual(['a.test'])
+    expect(next).toBe('127.0.0.1 b.test # rpx:pid=42\n')
   })
 })
