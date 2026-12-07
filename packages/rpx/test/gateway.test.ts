@@ -289,6 +289,35 @@ describe('mergeGatewayFragments parity with the ts-cloud assembler', () => {
     expect(merged.onDemandTls).toBeUndefined()
     expect(merged.originGuard).toBeUndefined()
   })
+
+  it('compares originGuard header case-insensitively, skips null routes, and ignores empty email/webroot', () => {
+    const warnings: string[] = []
+    const merged = mergeGatewayFragments([
+      {
+        file: 'a.json',
+        fragment: {
+          proxies: [null as any, { to: 'A.Example.com', from: 'localhost:3001' }],
+          onDemandTls: { enabled: true, allowedSuffixes: ['a.example.com'], email: '' },
+          acmeChallengeWebroot: '',
+          originGuard: { header: 'X-Origin-Verify', value: 'shared', hosts: ['a.example.com'] },
+        },
+      },
+      {
+        file: 'b.json',
+        fragment: {
+          proxies: [{ to: 'b.example.com', from: 'localhost:3002' }],
+          onDemandTls: { enabled: true, allowedSuffixes: ['b.example.com'], email: 'ops@example.com' },
+          acmeChallengeWebroot: '/var/www/acme',
+          originGuard: { header: 'x-origin-verify', value: 'shared', hosts: ['b.example.com'] },
+        },
+      },
+    ], { onWarning: m => warnings.push(m) })
+    expect(merged.originGuard?.hosts).toEqual(['a.example.com', 'b.example.com'])
+    expect(merged.onDemandTls?.email).toBe('ops@example.com')
+    expect(merged.acmeChallengeWebroot).toBe('/var/www/acme')
+    expect(merged.productionCerts?.certsDirServerNames).toEqual(['a.example.com', 'b.example.com'])
+    expect(warnings).toHaveLength(1)
+  })
 })
 
 describe('resolveGatewayOptions', () => {
