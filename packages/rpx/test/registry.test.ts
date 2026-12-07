@@ -254,4 +254,32 @@ describe('watchRegistry', () => {
 
     expect(seen[seen.length - 1]).toEqual(['keep'])
   })
+
+  it('detects auth-only updates in watchRegistry and supports concurrent writes', async () => {
+    await Promise.all([
+      writeEntry(entry('auth-app', { auth: { users: [{ username: 'a', password: '1' }] } }), tmpDir),
+      writeEntry(entry('auth-app', { auth: { users: [{ username: 'a', password: '1' }] } }), tmpDir),
+    ])
+
+    const seenAuth: Array<string | undefined> = []
+    const handle = watchRegistry(
+      (entries) => {
+        const match = entries.find(e => e.id === 'auth-app')
+        seenAuth.push(match?.auth?.users?.[0]?.password)
+      },
+      { dir: tmpDir, debounceMs: 25, pollMs: 50 },
+    )
+
+    const deadline1 = Date.now() + 1000
+    while (seenAuth.length === 0 && Date.now() < deadline1)
+      await new Promise(r => setTimeout(r, 20))
+
+    await writeEntry(entry('auth-app', { auth: { users: [{ username: 'a', password: '2' }] } }), tmpDir)
+    const deadline2 = Date.now() + 1500
+    while (seenAuth[seenAuth.length - 1] !== '2' && Date.now() < deadline2)
+      await new Promise(r => setTimeout(r, 25))
+    handle.close()
+
+    expect(seenAuth[seenAuth.length - 1]).toBe('2')
+  })
 })

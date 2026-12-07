@@ -15,6 +15,7 @@
  *     the registry directory.
  */
 import type { BasicAuthConfig, ImgxOptions, LoadBalancerConfig, PathRewrite, ProxyFrom, StaticRouteConfig } from './types'
+import { randomUUID } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as fsp from 'node:fs/promises'
 import { homedir } from 'node:os'
@@ -146,7 +147,7 @@ export async function writeEntry(entry: RegistryEntry, dir: string = getRegistry
 
   await ensureDir(dir)
   const finalPath = entryPath(dir, entry.id)
-  const tmpPath = `${finalPath}.tmp.${process.pid}.${Date.now()}`
+  const tmpPath = `${finalPath}.tmp.${process.pid}.${Date.now()}.${randomUUID()}`
   const json = JSON.stringify(entry, null, 2)
 
   try {
@@ -197,8 +198,9 @@ export async function readEntry(id: string, dir: string = getRegistryDir(), verb
     if (code === 'ENOENT')
       return null
     if (err instanceof SyntaxError) {
-      debugLog('registry', `entry ${id} has invalid JSON, removing`, verbose)
-      await fsp.unlink(target).catch(() => {})
+      // Do not unlink on SyntaxError: a non-atomic external editor/writer may
+      // still be flushing the file. Skip it for this read cycle instead.
+      debugLog('registry', `entry ${id} has invalid JSON, skipping`, verbose)
       return null
     }
     throw err
@@ -307,6 +309,7 @@ export function watchRegistry(
           imgx: entry.imgx,
           scan: entry.scan,
           static: entry.static,
+          auth: entry.auth,
           loadBalancer: entry.loadBalancer,
         }))
         .sort((a, b) => a.id.localeCompare(b.id)),
@@ -358,7 +361,7 @@ export function watchRegistry(
 
   const watcher = fs.watch(dir, { persistent: true }, (_eventType, filename) => {
     // Ignore temp files from our own atomic-write protocol.
-    if (filename && /\.tmp\.\d+\.\d+$/.test(filename))
+    if (filename && /\.tmp\.[^/]+$/.test(filename))
       return
     schedule()
   })
