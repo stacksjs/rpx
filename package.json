@@ -56,8 +56,8 @@
     "release:minor": "bunx --bun @stacksjs/bumpx minor --recursive --yes",
     "release:major": "bunx --bun @stacksjs/bumpx major --recursive --yes",
     "postinstall": "bunx bun-git-hooks",
-    "typecheck": "bunx tsc --noEmit",
-    "build": "for dir in packages/*; do if [ -f \"$dir/package.json\" ]; then echo \"Building $dir\" && bun run --cwd $dir build; fi; done",
+    "typecheck": "bunx --bun tsc --noEmit",
+    "build": "set -e; for dir in packages/*; do if [ -f \"$dir/package.json\" ]; then echo \"Building $dir\" && bun run --cwd \"$dir\" build; fi; done",
     "dev:docs": "bun --bun vitepress dev docs",
     "build:docs": "bun --bun vitepress build docs",
     "preview:docs": "bun --bun vitepress preview docs",
@@ -68,7 +68,6 @@
     "@stacksjs/bumpx": "^0.2.17",
     "@stacksjs/tlsx": "^0.13.19",
     "better-dx": "^0.2.15",
-    "typescript": "^7.0.2",
     "vite": "^8.0.1"
   },
   "workspaces": [

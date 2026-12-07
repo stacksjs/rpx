@@ -49,6 +49,8 @@ for (const target of targets) {
     'packages/rpx/bin/cli.ts',
     '--compile',
     '--minify',
+    '--external',
+    '@zig-utils/anti-virus',
     `--target=${target.bun}`,
     '--outfile',
     binary,

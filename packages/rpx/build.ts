@@ -3,32 +3,34 @@ import { chmod, readFile } from 'node:fs/promises'
 
 console.log('Building...')
 
-await Bun.build({
+const libBuild = await Bun.build({
   entrypoints: ['./src/index.ts'],
   outdir: './dist',
   format: 'esm',
   target: 'node',
   minify: true,
-  define: {
-    'process.env.NODE_ENV': '"production"',
-  },
   splitting: true,
   external: ['@zig-utils/anti-virus'],
   plugins: [dts()],
 })
+if (!libBuild.success) {
+  console.error('Library build failed:', libBuild.logs)
+  throw new Error('Failed to build @stacksjs/rpx library')
+}
 
-await Bun.build({
+const cliBuild = await Bun.build({
   entrypoints: ['./bin/cli.ts'],
   outdir: './dist/bin',
   format: 'esm',
   target: 'node',
   minify: true,
-  define: {
-    'process.env.NODE_ENV': '"production"',
-  },
   external: ['@zig-utils/anti-virus'],
   banner: '#!/usr/bin/env bun',
 })
+if (!cliBuild.success) {
+  console.error('CLI build failed:', cliBuild.logs)
+  throw new Error('Failed to build @stacksjs/rpx CLI')
+}
 
 const cliOutput = await readFile('./dist/bin/cli.js', 'utf8')
 const shebangs = cliOutput.match(/^#!.*$/gm) ?? []

@@ -20,7 +20,8 @@
     "environment",
     "proxy",
     "bun",
-    "bun-plugin",
+    "vite",
+    "vite-plugin",
     "stacks",
     "typescript",
     "javascript"
@@ -44,16 +45,12 @@
     "changelog": "changelogen --output CHANGELOG.md",
     "prepublishOnly": "bun --bun run build",
     "test": "bun test",
-    "typecheck": "bunx tsc --noEmit"
+    "typecheck": "bunx --bun tsc --noEmit"
   },
   "dependencies": {
-    "@stacksjs/rpx": "workspace:*",
-    "@stacksjs/tlsx": "^0.13.19"
+    "@stacksjs/rpx": "workspace:*"
   },
-  "simple-git-hooks": {
-    "pre-commit": "bunx lint-staged"
-  },
-  "lint-staged": {
-    "*.{js,ts}": "bunx --bun pickier . --fix"
+  "peerDependencies": {
+    "vite": ">=5.0.0"
   }
 }

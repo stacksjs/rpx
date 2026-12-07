@@ -42,14 +42,14 @@
     "dist"
   ],
   "scripts": {
-    "build": "bun build.ts && bun build --production ./bin/cli.ts --compile --outfile bin/rpx",
-    "compile": "bun build --production ./bin/cli.ts --compile --outfile bin/rpx",
+    "build": "bun build.ts && bun build --production ./bin/cli.ts --compile --external @zig-utils/anti-virus --outfile bin/rpx",
+    "compile": "bun build --production ./bin/cli.ts --compile --external @zig-utils/anti-virus --outfile bin/rpx",
     "compile:all": "bun run compile:linux-x64 && bun run compile:linux-arm64 && bun run compile:windows-x64 && bun run compile:darwin-x64 && bun run compile:darwin-arm64",
-    "compile:linux-x64": "bun build --production ./bin/cli.ts --compile --target=bun-linux-x64 --outfile bin/rpx-linux-x64",
-    "compile:linux-arm64": "bun build --production ./bin/cli.ts --compile --target=bun-linux-arm64 --outfile bin/rpx-linux-arm64",
-    "compile:windows-x64": "bun build --production ./bin/cli.ts --compile --target=bun-windows-x64 --outfile bin/rpx-windows-x64.exe",
-    "compile:darwin-x64": "bun build --production ./bin/cli.ts --compile --target=bun-darwin-x64 --outfile bin/rpx-darwin-x64",
-    "compile:darwin-arm64": "bun build --production ./bin/cli.ts --compile --target=bun-darwin-arm64 --outfile bin/rpx-darwin-arm64",
+    "compile:linux-x64": "bun build --production ./bin/cli.ts --compile --external @zig-utils/anti-virus --target=bun-linux-x64 --outfile bin/rpx-linux-x64",
+    "compile:linux-arm64": "bun build --production ./bin/cli.ts --compile --external @zig-utils/anti-virus --target=bun-linux-arm64 --outfile bin/rpx-linux-arm64",
+    "compile:windows-x64": "bun build --production ./bin/cli.ts --compile --external @zig-utils/anti-virus --target=bun-windows-x64 --outfile bin/rpx-windows-x64.exe",
+    "compile:darwin-x64": "bun build --production ./bin/cli.ts --compile --external @zig-utils/anti-virus --target=bun-darwin-x64 --outfile bin/rpx-darwin-x64",
+    "compile:darwin-arm64": "bun build --production ./bin/cli.ts --compile --external @zig-utils/anti-virus --target=bun-darwin-arm64 --outfile bin/rpx-darwin-arm64",
     "bench": "bun run bench/run.ts",
     "bench:html": "bun run bench/run.ts --html",
     "bench:latency": "bun run bench/run.ts --latency",
@@ -61,7 +61,7 @@
     "prepublishOnly": "bun build.ts",
     "release:binaries": "bun run compile:all && bun run zip",
     "test": "bun test",
-    "typecheck": "bunx tsc --noEmit",
+    "typecheck": "bunx --bun tsc --noEmit",
     "zip": "bun run zip:all",
     "zip:all": "bun run zip:linux-x64 && bun run zip:linux-arm64 && bun run zip:windows-x64 && bun run zip:darwin-x64 && bun run zip:darwin-arm64",
     "zip:linux-x64": "zip -j bin/rpx-linux-x64.zip bin/rpx-linux-x64",
@@ -72,7 +72,9 @@
   },
   "dependencies": {
     "@stacksjs/clapp": "^0.2.10",
+    "@stacksjs/clarity": "^0.3.28",
     "@stacksjs/tlsx": "^0.13.19",
+    "bunfig": "^0.15.6",
     "ts-images": "^0.2.17"
   },
   "peerDependencies": {
@@ -84,14 +86,6 @@
     }
   },
   "devDependencies": {
-    "bunfig": "^0.15.6",
-    "mitata": "^1.0.34",
-    "typescript": "^7.0.2"
-  },
-  "simple-git-hooks": {
-    "pre-commit": "bunx lint-staged"
-  },
-  "lint-staged": {
-    "*.{js,ts}": "bunx --bun pickier . --fix"
+    "mitata": "^1.0.34"
   }
 }

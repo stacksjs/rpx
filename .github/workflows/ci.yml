@@ -83,6 +83,21 @@ jobs:
       - name: Unit Test
         run: bun run test
 
+  dataplane:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v6.0.2
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: '0.17.0-dev.1441+d5181a9c9'
+
+      - name: Test and build Zig dataplane
+        working-directory: packages/rpx/dataplane
+        run: zig build test && zig build
+
   # The gateway ships as a prebuilt linux-arm64 binary (Raspberry Pi and other
   # aarch64 boxes), so the suite runs once under arm64 emulation. Kept as its
   # own job so the native x64 jobs are not slowed by QEMU.
