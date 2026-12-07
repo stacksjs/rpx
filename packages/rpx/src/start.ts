@@ -20,7 +20,7 @@ import { resolveScan } from './scan'
 import { createUpstreamPool, primaryUpstreamUrl, startHealthChecks, stopHealthChecks } from './load-balancer'
 import type { UpstreamPool } from './load-balancer'
 import { DefaultPortManager, findAvailablePort, isPortInUse } from './port-manager'
-import { ProcessManager } from './process-manager'
+import { processManager } from './process-manager'
 import { createOriginGuard } from './origin-guard'
 import { createProxyFetchHandler, createProxyWebSocketHandler } from './proxy-handler'
 import type { ProxyRoute, ProxyServer as ProxyServerLike } from './proxy-handler'
@@ -38,7 +38,6 @@ import { resolveStaticRoute } from './static-files'
 import { debugLog, getSudoPassword, http2ServeOptions, proxyMaxRequestBodySize, proxyIdleTimeout, safeStringify, shouldReusePort } from './utils'
 import { version } from './version'
 
-const processManager = new ProcessManager()
 // Create a global port manager for coordinating port usage
 const globalPortManager = new DefaultPortManager('0.0.0.0')
 

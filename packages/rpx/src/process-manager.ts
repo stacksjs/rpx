@@ -12,6 +12,25 @@ export interface ManagedProcess {
   env?: Record<string, string>
 }
 
+function signalProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
+  const pid = child.pid
+  if (process.platform !== 'win32' && typeof pid === 'number' && pid > 0) {
+    try {
+      process.kill(-pid, signal)
+      return
+    }
+    catch {
+      // Fall back to signaling the direct child if group signaling fails (ESRCH / EPERM).
+    }
+  }
+  try {
+    child.kill(signal)
+  }
+  catch {
+    // Process already exited.
+  }
+}
+
 export class ProcessManager {
   private processes: Map<string, ManagedProcess> = new Map()
   private isShuttingDown = false
@@ -22,20 +41,29 @@ export class ProcessManager {
       return
     }
 
-    const [cmd, ...args] = options.command.split(' ')
     const cwd = options.cwd || process.cwd()
 
     debugLog('start', `Starting process ${id}:`, verbose)
-    debugLog('start', `  Command: ${cmd} ${args.join(' ')}`, verbose)
+    debugLog('start', `  Command: ${options.command}`, verbose)
     debugLog('start', `  Working directory: ${cwd}`, verbose)
     debugLog('start', `  Environment variables: ${safeStringify(options.env)}`, verbose)
 
-    const childProcess = spawn(cmd, args, {
-      cwd,
-      env: { ...process.env, ...options.env },
-      shell: true,
-      stdio: 'inherit',
-    })
+    // Spawn in its own process group on POSIX so `stopProcess` can reap the
+    // shell and all descendant processes via `process.kill(-pid, signal)`.
+    const isPosix = process.platform !== 'win32'
+    const childProcess = isPosix
+      ? spawn('sh', ['-c', options.command], {
+          cwd,
+          env: { ...process.env, ...options.env },
+          detached: true,
+          stdio: 'inherit',
+        })
+      : spawn(options.command, [], {
+          cwd,
+          env: { ...process.env, ...options.env },
+          shell: true,
+          stdio: 'inherit',
+        })
 
     this.processes.set(id, {
       command: options.command,
@@ -45,94 +73,119 @@ export class ProcessManager {
     })
 
     return new Promise((resolve, reject) => {
+      let settled = false
+      let startupTimer: ReturnType<typeof setTimeout> | null = null
+
+      const finish = (err?: Error) => {
+        if (settled)
+          return
+        settled = true
+        if (startupTimer) {
+          clearTimeout(startupTimer)
+          startupTimer = null
+        }
+        if (err)
+          reject(err)
+        else
+          resolve()
+      }
+
+      startupTimer = setTimeout(() => {
+        if (!this.isShuttingDown && (childProcess.killed || childProcess.exitCode !== null || childProcess.signalCode !== null)) {
+          this.processes.delete(id)
+          finish(new Error(`Process ${id} exited during startup`))
+        }
+        else {
+          debugLog('start', `Process ${id} started successfully`, verbose)
+          finish()
+        }
+      }, 1000)
+
       childProcess.on('error', (err) => {
+        this.processes.delete(id)
         if (!this.isShuttingDown) {
           debugLog('start', `Process ${id} failed to start: ${err}`, verbose)
-          this.processes.delete(id)
-          reject(err)
+          finish(err)
           // Do NOT signal the whole process down — a reverse proxy must outlive a
           // flaky managed upstream. The rejected promise lets the caller decide;
           // every other route keeps serving.
         }
+        else {
+          finish()
+        }
       })
 
-      childProcess.on('exit', (code) => {
-        if (!this.isShuttingDown && code !== null && code !== 0) {
-          debugLog('start', `Process ${id} exited with code ${code}; leaving the proxy running`, verbose)
+      childProcess.on('exit', (code, signal) => {
+        // Always evict dead processes from the map (including exit code 0) so
+        // `isRunning`, `startProcess`, and `stopProcess` never see stale handles.
+        if (this.processes.get(id)?.process === childProcess)
           this.processes.delete(id)
-          reject(new Error(`Process ${id} exited with code ${code}`))
+        if (!this.isShuttingDown && (signal !== null || (code !== null && code !== 0))) {
+          debugLog('start', `Process ${id} exited with code ${code}${signal ? ` (signal ${signal})` : ''}; leaving the proxy running`, verbose)
+          finish(new Error(`Process ${id} exited with code ${code ?? signal}`))
           // No process.emit('SIGINT'): a child crashing after startup must not take
           // the reverse proxy down with it. (Post-startup this reject() is a no-op.)
         }
+        else if (!settled) {
+          finish()
+        }
       })
-
-      if (verbose) {
-        childProcess.stdout?.on('data', (data) => {
-          debugLog('process', `[${id}] ${data.toString().trim()}`, true)
-        })
-
-        childProcess.stderr?.on('data', (data) => {
-          debugLog('process', `[${id}] ERR: ${data.toString().trim()}`, true)
-        })
-      }
-
-      // Resolve after a delay to allow the process to start
-      setTimeout(() => {
-        if (!this.isShuttingDown && childProcess.killed) {
-          this.processes.delete(id)
-          reject(new Error(`Process ${id} was killed during startup`))
-        }
-        else {
-          debugLog('start', `Process ${id} started successfully`, verbose)
-          resolve()
-        }
-      }, 1000)
     })
   }
 
   async stopProcess(id: string, verbose?: boolean): Promise<void> {
     const managed = this.processes.get(id)
-    if (!managed?.process) {
+    const child = managed?.process
+    if (!child) {
+      this.processes.delete(id)
       debugLog('start', `No process found for ${id}`, verbose)
+      return
+    }
+
+    // If the child has already exited, never hang waiting for a future 'exit' event.
+    if (child.exitCode !== null || child.signalCode !== null) {
+      this.processes.delete(id)
       return
     }
 
     debugLog('start', `Stopping process ${id}`, verbose)
 
     return new Promise((resolve) => {
-      if (!managed.process) {
-        resolve()
-        return
-      }
+      let done = false
 
-      managed.process.once('exit', () => {
-        this.processes.delete(id)
+      const finish = () => {
+        if (done)
+          return
+        done = true
+        clearTimeout(killTimer)
+        clearTimeout(hardTimer)
+        if (this.processes.get(id)?.process === child)
+          this.processes.delete(id)
         debugLog('start', `Process ${id} stopped`, verbose)
         resolve()
-      })
-
-      try {
-        managed.process.kill('SIGTERM')
-
-        // Force kill after 3 seconds if process hasn't exited
-        setTimeout(() => {
-          if (managed.process) {
-            debugLog('start', `Force killing process ${id}`, verbose)
-            try {
-              managed.process.kill('SIGKILL')
-            }
-            // eslint-disable-next-line unused-imports/no-unused-vars
-            catch (err) {
-              // Ignore errors during force kill
-            }
-          }
-        }, 3000)
       }
-      catch (err) {
-        debugLog('start', `Error stopping process ${id}: ${err}`, verbose)
-        this.processes.delete(id)
-        resolve()
-      }
+
+      const killTimer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          debugLog('start', `Force killing process ${id}`, verbose)
+          signalProcessGroup(child, 'SIGKILL')
+        }
+      }, 3000)
+
+      const hardTimer = setTimeout(() => {
+        debugLog('start', `Timed out waiting for process ${id} exit`, verbose)
+        finish()
+      }, 5000)
+
+      if (typeof killTimer.unref === 'function')
+        killTimer.unref()
+      if (typeof hardTimer.unref === 'function')
+        hardTimer.unref()
+
+      child.once('exit', finish)
+      child.once('error', finish)
+
+      signalProcessGroup(child, 'SIGTERM')
     })
   }
 
@@ -158,7 +211,8 @@ export class ProcessManager {
 
   isRunning(id: string): boolean {
     const managed = this.processes.get(id)
-    return !!managed?.process && !managed.process.killed
+    const child = managed?.process
+    return !!child && !child.killed && child.exitCode === null && child.signalCode === null
   }
 }
 

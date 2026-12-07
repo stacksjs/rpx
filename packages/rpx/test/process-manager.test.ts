@@ -174,3 +174,50 @@ describe('ProcessManager', () => {
     })
   })
 })
+
+describe('ProcessManager real subprocess behavior', () => {
+  it('evicts exited processes (including exit code 0) and never deadlocks on stopProcess', async () => {
+    const pm = new ProcessManager()
+    await pm.startProcess('short-lived', { command: 'true' }, false)
+    // Wait briefly for the shell to finish exiting
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(pm.isRunning('short-lived')).toBe(false)
+    // Calling stopProcess on an already-exited or evicted process must resolve immediately
+    await pm.stopProcess('short-lived', false)
+    expect(pm.isRunning('short-lived')).toBe(false)
+  })
+
+  it('reaps the entire process group (including grandchildren) on stopProcess', async () => {
+    const pm = new ProcessManager()
+    const pidFile = `/tmp/rpx-pm-grandchild-${process.pid}-${Date.now()}.pid`
+    try {
+      await pm.startProcess('group-test', {
+        command: `sleep 60 & echo $! > "${pidFile}"; wait`,
+      }, false)
+      expect(pm.isRunning('group-test')).toBe(true)
+
+      const fs = await import('node:fs')
+      const grandchildPid = Number.parseInt(fs.readFileSync(pidFile, 'utf8').trim(), 10)
+      expect(Number.isInteger(grandchildPid) && grandchildPid > 0).toBe(true)
+
+      await pm.stopProcess('group-test', false)
+      expect(pm.isRunning('group-test')).toBe(false)
+
+      // Give kernel a brief moment to reap the grandchild
+      await new Promise(resolve => setTimeout(resolve, 100))
+      let grandchildAlive = true
+      try {
+        process.kill(grandchildPid, 0)
+      }
+      catch {
+        grandchildAlive = false
+      }
+      expect(grandchildAlive).toBe(false)
+    }
+    finally {
+      await pm.stopAll(false)
+      const fs = await import('node:fs')
+      fs.rmSync(pidFile, { force: true })
+    }
+  })
+})
