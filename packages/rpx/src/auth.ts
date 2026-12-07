@@ -12,9 +12,10 @@
  * and/or an Apache-style `htpasswd` file (bcrypt, apr1, SHA1, or plaintext lines).
  * All comparisons are constant-time to avoid leaking credentials via timing.
  */
-import { createHash, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import type { BasicAuthConfig } from './types'
+import { log } from './logger'
 
 /** A resolved, ready-to-enforce auth policy for one route. */
 export interface ResolvedAuth {
@@ -24,19 +25,24 @@ export interface ResolvedAuth {
   verify: (username: string, password: string) => boolean
 }
 
-/** ACME http-01 challenge prefix — never gated, or on-demand TLS issuance breaks. */
-const ACME_CHALLENGE_PREFIX = '/.well-known/acme-challenge/'
+/**
+ * Strict ACME http-01 challenge path matcher: single base64url token segment
+ * with no slashes, dots, or percent-encoding so traversal payloads like
+ * `/.well-known/acme-challenge/..%2f..%2fsecret` can never bypass auth.
+ */
+const ACME_CHALLENGE_PATH_RE = /^\/\.well-known\/acme-challenge\/[A-Za-z0-9_-]{1,256}$/
 
-/** Constant-time string compare that never short-circuits on length. */
+/** Cap base64 Authorization payload to prevent synchronous apr1/bcrypt CPU DoS. */
+const MAX_AUTH_ENCODED_LEN = 4096
+
+/** Process-scoped random key for fixed-length constant-time HMAC equality. */
+const HMAC_KEY = randomBytes(32)
+
+/** Constant-time string compare using fixed-length HMAC digests (no length leak). */
 function safeEqual(a: string, b: string): boolean {
-  const ab = Buffer.from(a, 'utf8')
-  const bb = Buffer.from(b, 'utf8')
-  if (ab.length !== bb.length) {
-    // Compare against self so the work (and timing) is independent of the inputs.
-    timingSafeEqual(ab, ab)
-    return false
-  }
-  return timingSafeEqual(ab, bb)
+  const ha = createHmac('sha256', HMAC_KEY).update(a, 'utf8').digest()
+  const hb = createHmac('sha256', HMAC_KEY).update(b, 'utf8').digest()
+  return timingSafeEqual(ha, hb)
 }
 
 /**
@@ -104,15 +110,20 @@ function verifyHtpasswdHash(password: string, hash: string): boolean {
   // Apache apr1 MD5.
   if (hash.startsWith('$apr1$')) {
     const parts = hash.split('$') // ['', 'apr1', salt, digest]
-    const salt = parts[2] ?? ''
-    return safeEqual(apr1Crypt(password, salt), hash)
+    if (parts.length !== 4 || !parts[2] || parts[2].length > 8 || !parts[3])
+      return false
+    return safeEqual(apr1Crypt(password, parts[2]), hash)
   }
   // SHA1: {SHA}base64(sha1(password)).
   if (hash.startsWith('{SHA}')) {
     const digest = createHash('sha1').update(password, 'utf8').digest('base64')
     return safeEqual(`{SHA}${digest}`, hash)
   }
-  // Plaintext htpasswd entry (no recognizable prefix).
+  // Reject unrecognized crypt/scheme hashes (e.g. $6$, $argon2id$, {SSHA})
+  // instead of falling through to a literal plaintext comparison.
+  if (hash.startsWith('$') || /^\{[A-Za-z0-9_-]+\}/.test(hash))
+    return false
+  // Plaintext htpasswd entry (no recognizable hash prefix).
   return safeEqual(password, hash)
 }
 
@@ -150,31 +161,60 @@ export function resolveAuth(cfg?: BasicAuthConfig): ResolvedAuth | undefined {
   }
 
   let htpasswd: Map<string, string> | undefined
+  let htpasswdConfigured = false
   if (cfg.htpasswdFile) {
+    htpasswdConfigured = true
     try {
       htpasswd = parseHtpasswd(readFileSync(cfg.htpasswdFile, 'utf8'))
     }
-    catch {
-      // Unreadable htpasswd file: fall back to inline creds only. A route that
-      // ends up with no credentials at all is reported as unprotected below.
+    catch (err) {
+      log.error(`Failed to read htpasswd file ${cfg.htpasswdFile}:`, err)
       htpasswd = undefined
     }
   }
 
-  if (inline.length === 0 && (!htpasswd || htpasswd.size === 0))
+  if (inline.length === 0 && (!htpasswd || htpasswd.size === 0)) {
+    // Fail closed when an htpasswd file was explicitly configured but could
+    // not be loaded or contained no entries — never silently expose the route.
+    if (htpasswdConfigured) {
+      log.error(`Auth configured with htpasswdFile "${cfg.htpasswdFile}" yielded no usable entries; failing closed`)
+      return { realm, verify: () => false }
+    }
     return undefined
+  }
+
+  // Pick a representative dummy hash from the htpasswd table so unknown
+  // usernames spend comparable verification time (preventing user enumeration).
+  let dummyHash: string | undefined
+  if (htpasswd) {
+    for (const h of htpasswd.values()) {
+      if (/^\$2[aby]?\$/.test(h)) {
+        dummyHash = h
+        break
+      }
+      if (!dummyHash || h.startsWith('$apr1$'))
+        dummyHash = h
+    }
+  }
 
   const verify = (username: string, password: string): boolean => {
     let ok = false
     // Check every inline credential without short-circuiting (constant work).
     for (const cred of inline) {
-      if (safeEqual(username, cred.username) && safeEqual(password, cred.password))
+      const userOk = safeEqual(username, cred.username)
+      const passOk = safeEqual(password, cred.password)
+      if (userOk && passOk)
         ok = true
     }
     if (htpasswd) {
       const hash = htpasswd.get(username)
-      if (hash && verifyHtpasswdHash(password, hash))
-        ok = true
+      if (hash) {
+        if (verifyHtpasswdHash(password, hash))
+          ok = true
+      }
+      else if (dummyHash) {
+        verifyHtpasswdHash(password, dummyHash)
+      }
     }
     return ok
   }
@@ -185,11 +225,11 @@ export function resolveAuth(cfg?: BasicAuthConfig): ResolvedAuth | undefined {
 /**
  * Enforce a route's Basic auth policy against a request. Returns `undefined`
  * when the request is authorized (handling continues) or a `401` challenge
- * `Response` when it is not. ACME http-01 challenge requests are always allowed
- * so on-demand certificate issuance for a protected host still works.
+ * `Response` when it is not. ACME http-01 challenge GET/HEAD requests for a
+ * single base64url token are exempt so on-demand TLS issuance still works.
  */
 export function enforceBasicAuth(req: Request, pathname: string, auth: ResolvedAuth): Response | undefined {
-  if (pathname.startsWith(ACME_CHALLENGE_PREFIX))
+  if ((req.method === 'GET' || req.method === 'HEAD') && ACME_CHALLENGE_PATH_RE.test(pathname))
     return undefined
 
   const header = req.headers.get('authorization') ?? ''
@@ -197,7 +237,7 @@ export function enforceBasicAuth(req: Request, pathname: string, auth: ResolvedA
   const scheme = sep === -1 ? header : header.slice(0, sep)
   const encoded = sep === -1 ? '' : header.slice(sep + 1).trim()
 
-  if (scheme.toLowerCase() === 'basic' && encoded) {
+  if (scheme.toLowerCase() === 'basic' && encoded && encoded.length <= MAX_AUTH_ENCODED_LEN) {
     let decoded = ''
     try {
       decoded = Buffer.from(encoded, 'base64').toString('utf8')
@@ -210,8 +250,9 @@ export function enforceBasicAuth(req: Request, pathname: string, auth: ResolvedA
       return undefined
   }
 
-  // Quote-escape the realm so a stray `"` can't break out of the header value.
-  const realm = auth.realm.replace(/["\\]/g, '')
+  // Strip quotes, backslashes, and ASCII control chars so the realm cannot
+  // break out of or corrupt the WWW-Authenticate header value.
+  const realm = auth.realm.replace(/[\x00-\x1F\x7F"\\]/g, '')
   return new Response('401 Unauthorized', {
     status: 401,
     headers: {

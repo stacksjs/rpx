@@ -83,6 +83,24 @@ describe('enforceBasicAuth', () => {
     expect(res).toBeUndefined()
   })
 
+  it('rejects ACME path traversal, percent-encoded dots, sub-paths, and non-GET methods', () => {
+    expect(enforceBasicAuth(req('https://dash.test/.well-known/acme-challenge/../../secret'), '/.well-known/acme-challenge/../../secret', auth)?.status).toBe(401)
+    expect(enforceBasicAuth(req('https://dash.test/.well-known/acme-challenge/..%2f..%2fsecret'), '/.well-known/acme-challenge/..%2f..%2fsecret', auth)?.status).toBe(401)
+    expect(enforceBasicAuth(req('https://dash.test/.well-known/acme-challenge/a/b'), '/.well-known/acme-challenge/a/b', auth)?.status).toBe(401)
+    expect(enforceBasicAuth(new Request('https://dash.test/.well-known/acme-challenge/token', { method: 'POST', headers: { host: 'dash.test' } }), '/.well-known/acme-challenge/token', auth)?.status).toBe(401)
+  })
+
+  it('rejects oversized Authorization headers immediately', () => {
+    const huge = `Basic ${'A'.repeat(8192)}`
+    expect(enforceBasicAuth(req('https://dash.test/', { authorization: huge }), '/', auth)?.status).toBe(401)
+  })
+
+  it('strips control characters from WWW-Authenticate realm', () => {
+    const ctrl = resolveAuth({ username: 'u', password: 'p', realm: 'ok\r\nX-Injected: 1' })!
+    const res = enforceBasicAuth(req('https://d.test/'), '/', ctrl)
+    expect(res?.headers.get('www-authenticate')).toBe('Basic realm="okX-Injected: 1", charset="UTF-8"')
+  })
+
   it('tolerates malformed Authorization headers without throwing', () => {
     expect(enforceBasicAuth(req('https://d.test/', { authorization: 'Basic !!!notbase64' }), '/', auth)?.status).toBe(401)
     expect(enforceBasicAuth(req('https://d.test/', { authorization: 'Bearer abc' }), '/', auth)?.status).toBe(401)
@@ -128,6 +146,24 @@ describe('htpasswd verification', () => {
   it('falls back to inline credentials when the htpasswd file is unreadable', () => {
     const auth = resolveAuth({ username: 'admin', password: 'pw', htpasswdFile: '/no/such/file' })!
     expect(auth.verify('admin', 'pw')).toBe(true)
+  })
+
+  it('fails closed when htpasswdFile is unreadable or empty and no inline credentials exist', async () => {
+    const missing = resolveAuth({ htpasswdFile: '/no/such/file' })
+    expect(missing).toBeDefined()
+    expect(missing!.verify('admin', 'pw')).toBe(false)
+
+    const emptyFile = await htpasswdFile('# only comments\n')
+    const empty = resolveAuth({ htpasswdFile: emptyFile })
+    expect(empty).toBeDefined()
+    expect(empty!.verify('admin', 'pw')).toBe(false)
+  })
+
+  it('rejects unrecognized hash schemes instead of comparing plaintext', async () => {
+    const file = await htpasswdFile('alice:$6$rounds=5000$salt$hashvalue\nbob:{SSHA}abcdef')
+    const auth = resolveAuth({ htpasswdFile: file })!
+    expect(auth.verify('alice', '$6$rounds=5000$salt$hashvalue')).toBe(false)
+    expect(auth.verify('bob', '{SSHA}abcdef')).toBe(false)
   })
 })
 
