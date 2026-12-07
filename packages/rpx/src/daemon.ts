@@ -19,7 +19,8 @@
 import type { LocalCaConfig, OnDemandSitesConfig, OnDemandTlsConfig, ProductionTlsConfig, ProxyOptions, SSLConfig, TlsOption } from './types'
 import type { DefaultTlsContext } from './sni'
 import type { OnNoRoute, ProxyRoute, ProxyServer as ProxyServerLike } from './proxy-handler'
-import { spawn as nodeSpawn } from 'node:child_process'
+import { execFileSync, spawn as nodeSpawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import * as fsp from 'node:fs/promises'
 import { homedir } from 'node:os'
 import * as path from 'node:path'
@@ -34,7 +35,7 @@ import {
   generateCertificate,
   SHARED_DEV_HOST_CERT_PATH,
 } from './https'
-import { createUpstreamPool, primaryUpstreamUrl, resolveUpstreamUrls, startHealthChecks, stopHealthChecks } from './load-balancer'
+import { createUpstreamPool, primaryUpstreamUrl, startHealthChecks, stopHealthChecks } from './load-balancer'
 import type { UpstreamPool } from './load-balancer'
 import { createProxyFetchHandler, createProxyWebSocketHandler } from './proxy-handler'
 import { resolveImgx } from './imgx'
@@ -60,7 +61,7 @@ import {
   syncDevelopmentDnsFromRegistry,
   tearDownDevelopmentDns,
 } from './dns'
-import { debugLog, execSudoSync, http2ServeOptions, proxyMaxRequestBodySize, shouldReusePort } from './utils'
+import { debugLog, execSudoFileSync, http2ServeOptions, proxyIdleTimeout, proxyMaxRequestBodySize, shouldReusePort } from './utils'
 
 export interface DaemonOptions {
   verbose?: boolean
@@ -188,56 +189,91 @@ export async function isDaemonRunning(rpxDir: string = getDaemonRpxDir()): Promi
   return pid !== null && isPidAlive(pid)
 }
 
+const MAX_LOCK_ATTEMPTS = 10
+
 /**
- * Acquire the daemon's single-instance lock by atomically creating
- * `daemon.pid`. If the file exists but holds a stale PID we take it over;
- * otherwise we throw.
- *
- * `O_CREAT | O_EXCL` (`'wx'`) guarantees only one process wins the create
- * race, so we don't need an external lock library.
+ * Acquire the daemon's single-instance lock by atomically writing a temp file
+ * containing our PID and hard-linking it to `daemon.pid`. Unlike `O_CREAT|O_EXCL`
+ * followed by a separate `write()`, a hard-link guarantees `daemon.pid` NEVER
+ * appears as a 0-byte empty file to concurrent readers. Bounded retries prevent
+ * infinite loops if the stale file cannot be unlinked.
  */
 export async function acquireDaemonLock(rpxDir: string = getDaemonRpxDir()): Promise<string> {
   await fsp.mkdir(rpxDir, { recursive: true })
   const pidPath = getDaemonPidPath(rpxDir)
+  const tmpPath = `${pidPath}.tmp.${process.pid}.${randomUUID()}`
 
-  while (true) {
-    try {
-      const fh = await fsp.open(pidPath, 'wx')
+  await fsp.writeFile(tmpPath, `${process.pid}\n`, { encoding: 'utf8', mode: 0o644 })
+  try {
+    for (let attempt = 0; attempt < MAX_LOCK_ATTEMPTS; attempt++) {
       try {
-        await fh.write(`${process.pid}\n`)
+        await fsp.link(tmpPath, pidPath)
+        return pidPath
       }
-      finally {
-        await fh.close()
+      catch (err) {
+        const code = (err as NodeJS.ErrnoException).code
+        if (code !== 'EEXIST') {
+          // On filesystems without hard-link support (e.g. certain virtual FS),
+          // fall back to atomic 'wx' creation.
+          if (code === 'EXDEV' || code === 'EPERM' || code === 'ENOTSUP' || code === 'EOPNOTSUPP') {
+            try {
+              const fh = await fsp.open(pidPath, 'wx')
+              try {
+                await fh.write(`${process.pid}\n`)
+              }
+              finally {
+                await fh.close()
+              }
+              return pidPath
+            }
+            catch (wxErr) {
+              if ((wxErr as NodeJS.ErrnoException).code !== 'EEXIST')
+                throw wxErr
+            }
+          }
+          else {
+            throw err
+          }
+        }
       }
-      return pidPath
-    }
-    catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST')
-        throw err
-    }
 
-    // File exists — figure out whether it's a real owner or a stale leftover.
-    const existing = await readDaemonPid(rpxDir)
-    if (existing !== null && isPidAlive(existing))
-      throw new Error(`rpx daemon already running (pid=${existing})`)
+      // File exists — figure out whether it's a real owner or a stale leftover.
+      const existing = await readDaemonPid(rpxDir)
+      if (existing !== null && isPidAlive(existing))
+        throw new Error(`rpx daemon already running (pid=${existing})`)
 
-    // Stale: remove and retry. The retry loses the race iff a different
-    // process recreates the file in between, which we'll detect on the next
-    // iteration.
-    await fsp.unlink(pidPath).catch(() => {})
+      // Stale: remove and retry.
+      await fsp.unlink(pidPath).catch(() => {})
+      if (attempt > 0)
+        await new Promise(resolve => setTimeout(resolve, 25))
+    }
+    throw new Error(`failed to acquire rpx daemon lock at ${pidPath} after ${MAX_LOCK_ATTEMPTS} attempts`)
+  }
+  finally {
+    await fsp.unlink(tmpPath).catch(() => {})
   }
 }
 
-export async function releaseDaemonLock(rpxDir: string = getDaemonRpxDir()): Promise<void> {
-  await fsp.unlink(getDaemonPidPath(rpxDir)).catch(() => {})
+/**
+ * Release the daemon lock file. When `expectedPid` is provided, only unlinks if
+ * the file still references that PID (or is dead/unparseable), preventing an
+ * exiting process from deleting a newer daemon's lock.
+ */
+export async function releaseDaemonLock(rpxDir: string = getDaemonRpxDir(), expectedPid?: number): Promise<void> {
+  const pidPath = getDaemonPidPath(rpxDir)
+  if (expectedPid !== undefined) {
+    const current = await readDaemonPid(rpxDir).catch(() => null)
+    if (current !== null && current !== expectedPid && isPidAlive(current))
+      return
+  }
+  await fsp.unlink(pidPath).catch(() => {})
 }
 
 /**
- * Upstream pools for registry-backed routes, keyed by entry id so pool state
- * (health, round-robin cursor, active-connection counts) survives across
- * `rebuild()` calls — the registry watcher rebuilds the whole routing table
- * from scratch on every add/remove/change, and recreating pools each time
- * would otherwise reset load-balancer state on unrelated registry churn.
+ * Default module-level upstream pool cache used by `entryToRoute` when callers
+ * (such as unit tests) do not pass an instance-scoped cache. Daemon instances
+ * pass their own private Map so concurrent in-process daemons never clobber
+ * each other's pools on shutdown.
  */
 const registryUpstreamPools = new Map<string, UpstreamPool>()
 
@@ -246,25 +282,39 @@ const registryUpstreamPools = new Map<string, UpstreamPool>()
  * their active-health-check timers) so a removed/renamed route's pool doesn't
  * leak forever.
  */
-function pruneRegistryUpstreamPools(liveIds: Set<string>): void {
-  for (const [id, pool] of registryUpstreamPools) {
+function pruneRegistryUpstreamPools(liveIds: Set<string>, cache: Map<string, UpstreamPool> = registryUpstreamPools): void {
+  for (const [id, pool] of cache) {
     if (!liveIds.has(id)) {
       stopHealthChecks(pool)
-      registryUpstreamPools.delete(id)
+      cache.delete(id)
     }
   }
 }
 
 /**
- * Whether `pool`'s upstream URLs (in order) still match what `from` currently
- * resolves to. Order-sensitive because round-robin/weighted-round-robin
- * cursor state is positional.
+ * Whether `pool`'s upstream URLs, weights, strategy, and health-check settings
+ * still match what `(from, loadBalancer)` currently resolves to.
  */
-function poolMatchesFrom(pool: UpstreamPool, from: RegistryEntry['from']): boolean {
-  const currentUrls = resolveUpstreamUrls(from ?? 'localhost:1')
-  if (pool.upstreams.length !== currentUrls.length)
+function poolMatchesConfig(pool: UpstreamPool, from: RegistryEntry['from'], loadBalancer?: RegistryEntry['loadBalancer']): boolean {
+  const expected = createUpstreamPool(from ?? 'localhost:1', loadBalancer)
+  if (pool.strategy !== expected.strategy)
     return false
-  return pool.upstreams.every((u, i) => u.url === currentUrls[i])
+  if (pool.upstreams.length !== expected.upstreams.length)
+    return false
+  for (let i = 0; i < expected.upstreams.length; i++) {
+    if (pool.upstreams[i]!.url !== expected.upstreams[i]!.url)
+      return false
+    if (pool.upstreams[i]!.weight !== expected.upstreams[i]!.weight)
+      return false
+  }
+  const a = pool.healthCheck
+  const b = expected.healthCheck
+  return a.enabled === b.enabled
+    && a.path === b.path
+    && a.interval === b.interval
+    && a.timeout === b.timeout
+    && a.healthyThreshold === b.healthyThreshold
+    && a.unhealthyThreshold === b.unhealthyThreshold
 }
 
 /**
@@ -275,7 +325,10 @@ function poolMatchesFrom(pool: UpstreamPool, from: RegistryEntry['from']): boole
  * Exported for tests, which exercise the entry-id-keyed pool cache/reconcile
  * logic directly rather than through a full daemon + live HTTP round trip.
  */
-export function entryToRoute(entry: RegistryEntry): ProxyRoute {
+export function entryToRoute(
+  entry: RegistryEntry,
+  poolCache: Map<string, UpstreamPool> = registryUpstreamPools,
+): ProxyRoute {
   const cleanUrls = entry.cleanUrls ?? false
   const basePath = normalizePathPrefix(entry.path)
   const auth = resolveAuth(entry.auth)
@@ -284,7 +337,7 @@ export function entryToRoute(entry: RegistryEntry): ProxyRoute {
       static: resolveStaticRoute(entry.static, cleanUrls),
       cleanUrls,
       imgx: resolveImgx(entry.imgx),
-    scan: resolveScan(entry.scan),
+      scan: resolveScan(entry.scan),
       basePath,
       auth,
     }
@@ -293,19 +346,17 @@ export function entryToRoute(entry: RegistryEntry): ProxyRoute {
   const primaryFrom = primaryUpstreamUrl(from)
   const fromUrl = new URL(primaryFrom.startsWith('http') ? primaryFrom : `http://${primaryFrom}`)
 
-  let pool = registryUpstreamPools.get(entry.id)
-  // A registry entry keeps its `id` across in-place edits (e.g. `from` gets
-  // updated to add/remove/replace an upstream). A cached pool that no longer
-  // matches the entry's current upstream list is stale — rebuild it rather
-  // than silently keep routing to the old addresses.
-  if (pool && !poolMatchesFrom(pool, from)) {
+  let pool = poolCache.get(entry.id)
+  // A registry entry keeps its `id` across in-place edits (e.g. `from`, weights,
+  // strategy, or health-check settings change). Rebuild any stale pool.
+  if (pool && !poolMatchesConfig(pool, from, entry.loadBalancer)) {
     stopHealthChecks(pool)
     pool = undefined
   }
   if (!pool) {
     pool = createUpstreamPool(from, entry.loadBalancer)
     startHealthChecks(pool)
-    registryUpstreamPools.set(entry.id, pool)
+    poolCache.set(entry.id, pool)
   }
 
   return {
@@ -512,6 +563,70 @@ export function daemonReactiveIssuanceAllowed(
 }
 
 /**
+ * Parse and validate an HTTP Host header for safe HTTPS redirect construction.
+ * Preserves bracketed IPv6 literals (`[::1]:8080` → `[::1]`) and rejects
+ * invalid/injected host strings (slashes, `@`, whitespace, CR/LF, etc.).
+ */
+function parseSafeRedirectHost(rawHost: string): string | null {
+  const trimmed = rawHost.trim()
+  if (!trimmed || trimmed.length > 255)
+    return null
+  // Reject any characters that could inject path, userinfo, query, fragment, or headers.
+  if (/[\s/@\\?#\r\n]/.test(trimmed))
+    return null
+  if (trimmed.startsWith('[')) {
+    const end = trimmed.indexOf(']')
+    if (end <= 1)
+      return null
+    const literal = trimmed.slice(1, end)
+    if (!/^[0-9a-f:.]+$/i.test(literal))
+      return null
+    const rest = trimmed.slice(end + 1)
+    if (rest && !/^:\d{1,5}$/.test(rest))
+      return null
+    return `[${literal}]`
+  }
+  const colonIdx = trimmed.indexOf(':')
+  const host = colonIdx === -1 ? trimmed : trimmed.slice(0, colonIdx)
+  if (colonIdx !== -1 && !/^\d{1,5}$/.test(trimmed.slice(colonIdx + 1)))
+    return null
+  if (!host || !/^[a-z0-9.-]+$/i.test(host) || host.startsWith('-') || host.includes('..'))
+    return null
+  return host
+}
+
+/**
+ * Bind a Bun server, falling back to `0.0.0.0` when the default dual-stack `::`
+ * address is unsupported on an IPv4-only host.
+ */
+function serveDualStack(
+  options: Parameters<typeof Bun.serve>[0],
+  hostnameIsDefault: boolean,
+  verbose?: boolean,
+): ReturnType<typeof Bun.serve> {
+  try {
+    return Bun.serve(options)
+  }
+  catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    const unsupported = /EAFNOSUPPORT|EADDRNOTAVAIL|address family/i.test(message)
+
+    if (!hostnameIsDefault || (options as { hostname?: string }).hostname !== '::' || !unsupported)
+      throw error
+
+    debugLog('daemon', `no IPv6 on this host (${message}); binding 0.0.0.0`, verbose)
+    return Bun.serve({ ...options, hostname: '0.0.0.0' } as Parameters<typeof Bun.serve>[0])
+  }
+}
+
+/** Detach a signal handler defensively (tolerating stubbed `process` in tests). */
+function detachSignal(event: NodeJS.Signals, handler: (...args: any[]) => void): void {
+  const remove = (process as Partial<NodeJS.Process>).removeListener ?? (process as Partial<NodeJS.Process>).off
+  if (typeof remove === 'function')
+    remove.call(process, event, handler)
+}
+
+/**
  * The shared `:80` handler: serve ACME http-01 challenges, kick off on-demand
  * issuance for an approved-but-uncovered host, then 301 to HTTPS. The request
  * target is parsed defensively — scanners constantly send malformed/relative
@@ -524,6 +639,7 @@ export function handleHttpRedirect(
   onDemand: OnDemandCertManager | null,
   acmeChallengeWebroot?: string,
   shouldEnsureCert?: (host: string) => boolean,
+  httpsPort = 443,
 ): Response {
   let u: URL
   try {
@@ -532,7 +648,9 @@ export function handleHttpRedirect(
   catch {
     return new Response('Bad Request', { status: 400 })
   }
-  const host = (req.headers.get('host') ?? u.hostname).split(':')[0]
+  const host = parseSafeRedirectHost(req.headers.get('host') ?? u.hostname)
+  if (!host)
+    return new Response('Bad Request', { status: 400 })
 
   if (u.pathname.startsWith('/.well-known/acme-challenge/')) {
     // On-demand TLS (rpx's own ACME client) keeps its tokens in memory.
@@ -555,12 +673,15 @@ export function handleHttpRedirect(
 
   // First plaintext hit for an approved-but-uncovered host: kick off issuance so
   // the cert exists for the subsequent HTTPS request (don't block the redirect).
-  if (onDemand && !onDemand.hasCert(host) && (!shouldEnsureCert || shouldEnsureCert(host)))
-    onDemand.ensureCert(host).catch(() => {})
+  const lookupHost = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host
+  if (onDemand && !onDemand.hasCert(lookupHost) && (!shouldEnsureCert || shouldEnsureCert(lookupHost)))
+    onDemand.ensureCert(lookupHost).catch(() => {})
 
+  const authority = httpsPort > 0 && httpsPort !== 443 ? `${host}:${httpsPort}` : host
+  const safePath = u.pathname.startsWith('//') ? `/${u.pathname.replace(/^\/+/, '')}` : u.pathname
   return new Response(null, {
     status: 301,
-    headers: { Location: `https://${host}${u.pathname}${u.search}` },
+    headers: { Location: `https://${authority}${safePath}${u.search}` },
   })
 }
 
@@ -625,10 +746,14 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       throw new Error('rpx daemon: https: false is not supported with workers > 1 (the cluster shares the HTTPS port only); run a single process')
     if (opts.onDemandSites?.enabled)
       log.warn('rpx: on-demand sites are not supported in cluster mode (workers > 1); ignoring')
-    return runDaemonCoordinator(opts, { rpxDir, registryDir, httpsPort, httpPort, hostname, verbose, gcIntervalMs, workers })
+    return runDaemonCoordinator(opts, { rpxDir, registryDir, httpsPort, httpPort, hostname, hostnameIsDefault, verbose, gcIntervalMs, workers })
   }
 
   const pidPath = await acquireDaemonLock(rpxDir)
+
+  // Instance-scoped upstream pool cache so concurrent in-process daemons
+  // never interfere with each other's pools or health-check timers.
+  const upstreamPools = new Map<string, UpstreamPool>()
 
   // Module-scoped state so the watcher and fetch handler share one routing view.
   // Routing table keyed by host pattern; each host owns an ordered list of
@@ -636,429 +761,468 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   // most-specific `*.suffix` wildcard (see `matchHostList`); within a host the
   // longest matching path prefix wins (see `matchHostRoute`).
   let routingTable: HostRoutes<ProxyRoute> = new Map()
-  const getRoute = (host: string, pathname: string): ProxyRoute | undefined =>
-    matchHostRoute(routingTable, host, pathname)
+  let supervisor: SiteSupervisor | null = null
+  const getRoute = (host: string, pathname: string): ProxyRoute | undefined => {
+    const route = matchHostRoute(routingTable, host, pathname)
+    if (route && supervisor)
+      supervisor.touch(host)
+    return route
+  }
 
   function rebuild(entries: RegistryEntry[]): void {
     routingTable = buildHostRoutes(
-      entries.map(e => ({ host: e.to, path: e.path, route: entryToRoute(e) })),
+      entries.map(e => ({ host: e.to, path: e.path, route: entryToRoute(e, upstreamPools) })),
     )
-    pruneRegistryUpstreamPools(new Set(entries.map(e => e.id)))
+    pruneRegistryUpstreamPools(new Set(entries.map(e => e.id)), upstreamPools)
     const hosts = Array.from(routingTable.keys())
     debugLog('daemon', `routing table now covers ${hosts.length} host(s): ${hosts.join(', ') || '<empty>'}`, verbose)
   }
 
-  // Initial GC + load before binding so the very first request finds a route.
-  await gcStaleEntries(registryDir, verbose).catch((err) => {
-    debugLog('daemon', `initial gc failed: ${err}`, verbose)
-  })
-  // Reap rpx-owned /etc/hosts lines whose dev-session owner is gone; they
-  // outrank DNS, so a leftover line hijacks the domain even after the
-  // registry entry and resolver file are cleaned up.
-  await removeStaleRpxHosts({ verbose }).catch((err) => {
-    debugLog('daemon', `stale hosts GC on start failed: ${err}`, verbose)
-  })
-  const initialEntries = await readAll(registryDir, verbose)
-  rebuild(initialEntries)
-
-  await reconcileStaleDevelopmentDns({ rpxDir, verbose }).catch((err) => {
-    debugLog('daemon', `DNS reconcile on start failed: ${err}`, verbose)
-  })
-  await syncDevelopmentDnsFromRegistry(initialEntries, { rpxDir, verbose, ownerPid: process.pid }).catch((err) => {
-    debugLog('daemon', `DNS setup on start failed: ${err}`, verbose)
-  })
-
-  // Production per-domain SNI: serve real PEM certs (e.g. Let's Encrypt) keyed
-  // by server name on the one listener. Falls back to the dev shared cert when
-  // no usable production certs are configured.
-  let sniTls: Array<{ serverName: string, cert: string, key: string }> = []
-  if (opts.productionCerts && !plainHttp) {
-    sniTls = await buildSniTlsConfig(opts.productionCerts, verbose)
-    if (verbose && sniTls.length > 0)
-      log.info(`SNI: serving ${sniTls.length} real cert(s): ${sniTls.map(e => e.serverName).join(', ')}`)
-  }
-  // LAN production mode: the local-CA leaf goes first in the SNI set (so the
-  // memory cap can never drop it) and doubles as the default context for
-  // connections that send no SNI (an IP-literal URL).
-  let defaultTls: DefaultTlsContext | null = null
-  if (opts.localCa && !plainHttp) {
-    const local = await ensureLocalCa(opts.localCa, { verbose, onDemandTls: opts.onDemandTls })
-    const localHosts = new Set(local.entries.map(e => e.serverName))
-    sniTls = [...local.entries, ...sniTls.filter(e => !localHosts.has(e.serverName))]
-    defaultTls = local.defaultTls
-    if (verbose)
-      log.info(`Local CA: ${local.leafMinted ? `minted leaf (${local.renewalReason})` : 'reusing leaf'} for ${[...localHosts].join(', ')}; valid until ${local.notAfter.toISOString()}`)
-  }
-  // Real certs: a name none of them matches gets a neutral certificate, never
-  // whichever tenant's certificate Bun would otherwise default to.
-  if (!defaultTls && !plainHttp && (sniTls.length > 0 || opts.onDemandTls?.enabled))
-    defaultTls = await fallbackTlsContext(verbose)
-
-  // On-demand sites (opt-in): when a request finds no live route, resolve the
-  // host to a project, boot its dev server, and hold the request behind a
-  // "starting…" splash until the freshly-published route goes live.
-  // Hosts whose on-demand site is booting (but hasn't published a route yet) —
-  // included in the dev cert SAN so their splash has a valid certificate.
-  const onDemandCertHosts = new Set<string>()
-  let supervisor: SiteSupervisor | null = null
-  let onNoRoute: OnNoRoute | undefined
-  if (opts.onDemandSites?.enabled) {
-    supervisor = new SiteSupervisor({
-      resolver: createSiteResolver(opts.onDemandSites),
-      registryDir,
-      rpxDir,
-      verbose,
-      startupTimeoutMs: opts.onDemandSites.startupTimeoutMs,
-      // The routing table is rebuilt in place on every registry change; the
-      // closure reads the current value so "is this host live yet?" stays fresh.
-      isHostRoutable: host => matchHostList(routingTable, host) !== undefined,
-      // Cover a booting host in the dev cert before its route exists.
-      onSiteActivating: host => { void ensureHostInDevCert(host) },
-    })
-    onNoRoute = async (host) => {
-      const status = await supervisor!.onRequest(host)
-      switch (status.kind) {
-        case 'ready':
-          return { retry: true }
-        case 'starting':
-          return renderStartingPage({ host: status.host, sinceMs: status.sinceMs, logTail: status.logTail })
-        case 'failed':
-          return renderFailedPage({ host: status.host, error: status.error, logTail: status.logTail })
-        case 'unknown':
-        default:
-          return undefined
-      }
-    }
-    if (verbose)
-      log.info('rpx: on-demand sites enabled')
-  }
-
-  const fetchHandler = createProxyFetchHandler(getRoute, verbose, onNoRoute)
-  const wsHandler = createProxyWebSocketHandler(verbose)
-
-  // Bootstrap the dev shared cert once when there's no real SNI set, so a single
-  // SNI listener with on-demand can still answer hosts that aren't covered yet.
-  let devSslConfig: SSLConfig | null = null
-  if (!plainHttp && sniTls.length === 0)
-    devSslConfig = await bootstrapTls(opts, registryDir)
-
-  // On-demand TLS manager (opt-in). Holds the live SNI set; lazily issues real
-  // certs for approved unknown hosts via ACME http-01 served from our :80
-  // listener (Bun can't issue at handshake time — see on-demand.ts header).
-  const onDemandCfg = opts.onDemandTls
-  const onDemand: OnDemandCertManager | null = onDemandCfg?.enabled && !plainHttp
-    ? new OnDemandCertManager({
-        config: onDemandCfg,
-        certsDir: onDemandCfg.certsDir ?? opts.productionCerts?.certsDir ?? path.join(rpxDir, 'on-demand-certs'),
-        initial: sniTls,
-        verbose,
-        // A supervised production process restarts after the PEM is safely on
-        // disk. Local foreground use keeps the sub-second in-process rebind.
-        onCertAdded: (entries) => {
-          if (resolveCertificateReloadStrategy() === 'restart') {
-            debugLog('on-demand', 'certificate installed; restarting supervised gateway to reload TLS', verbose)
-            setTimeout(() => process.kill(process.pid, 'SIGTERM'), 10).unref()
-          }
-          else {
-            void rebuildTls(entries)
-          }
-        },
-      })
-    : null
-
-  /** Build the TLS option for Bun.serve from the current SNI set (or dev cert). */
-  function tlsFor(entries: Array<{ serverName: string, cert: string, key: string }>): Bun.TLSOptions | Bun.TLSOptions[] {
-    if (entries.length > 0)
-      return buildListenerTls({ sni: entries, defaultTls, maxTlsContexts: opts.maxTlsContexts, verbose })
-    // No real certs: fall back to the dev self-signed shared cert.
-    return withLowMemoryTls({
-      key: devSslConfig!.key,
-      cert: devSslConfig!.cert,
-      ca: devSslConfig!.ca,
-      requestCert: false,
-      rejectUnauthorized: false,
-    })
-  }
-
-  /**
-   * Bind, falling back to IPv4 when the host has no IPv6.
-   *
-   * Only when the address was our own dual-stack default; an operator's
-   * explicit choice is never second-guessed.
-   */
-  function serveDualStack(options: Parameters<typeof Bun.serve>[0]): ReturnType<typeof Bun.serve> {
-    try {
-      return Bun.serve(options)
-    }
-    catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      const unsupported = /EAFNOSUPPORT|EADDRNOTAVAIL|address family/i.test(message)
-
-      if (!hostnameIsDefault || (options as { hostname?: string }).hostname !== '::' || !unsupported)
-        throw error
-
-      debugLog('daemon', `no IPv6 on this host (${message}); binding 0.0.0.0`, opts.verbose)
-      return Bun.serve({ ...options, hostname: '0.0.0.0' } as Parameters<typeof Bun.serve>[0])
-    }
-  }
-
-  /** (Re)create the :443 listener. Factored so on-demand can rebuild it. */
-  function serveHttps(entries: Array<{ serverName: string, cert: string, key: string }>): ReturnType<typeof Bun.serve> {
-    const tls = tlsFor(entries)
-    return serveDualStack({
-      maxRequestBodySize: proxyMaxRequestBodySize(),
-      port: httpsPort,
-      hostname,
-      // Opt-in (RPX_REUSE_PORT): multi-instance :443 sharing on Linux. Off by
-      // default — see shouldReusePort(). rpx never spawns its own cluster.
-      reusePort: shouldReusePort(),
-      tls,
-      // Opt-in (RPX_HTTP2): h2 over ALPN beside HTTP/1.1. See shouldServeHttp2().
-      ...http2ServeOptions(tls),
-      fetch(req: Request, server: unknown) {
-        return fetchHandler(req, server as ProxyServerLike)
-      },
-      websocket: wsHandler,
-      error(err: Error) {
-        debugLog('daemon', `https server error: ${err}`, verbose)
-        return new Response(`Server Error: ${err.message}`, { status: 500 })
-      },
-    })
-  }
-
-  const registryHostsForTls = (entries: RegistryEntry[]) =>
-    [...new Set(entries.map(e => e.to).filter(Boolean))]
-
-  const devTlsEntries = (entries: RegistryEntry[]) => {
-    if (!devSslConfig)
-      return sniTls
-    return devSslToSniEntries([...registryHostsForTls(entries), ...onDemandCertHosts, 'rpx.localhost'], devSslConfig)
-  }
-
-  let httpsServer: ReturnType<typeof Bun.serve> | null = plainHttp
-    ? null
-    : serveHttps(
-        onDemand
-          ? onDemand.sniEntries()
-          : (sniTls.length > 0 ? sniTls : devTlsEntries(initialEntries)),
-      )
-
-  /**
-   * Bun has no working SNICallback and `server.reload({ tls })` does not update
-   * certs at runtime (verified Bun 1.3.14/1.4.0). So to serve a freshly-issued
-   * cert we tear the old listener down and re-bind with the augmented SNI set.
-   * The rebind is sub-second; if the OS hasn't freed the port yet we retry on a
-   * short async backoff. In-flight requests on the old listener drain
-   * (`stop(false)`). Only ever invoked from the (async) issuance callback.
-   */
-  // Single-flight rebuild state. Concurrent on-demand issuances must never run
-  // two `stop(false)`/`serveHttps()` swaps at once (they'd race the `httpsServer`
-  // reference and could leave :443 unbound or serving a stale SNI set). Instead
-  // we record the newest desired set and let one in-flight rebuild converge to it.
-  let rebuildLatest: Array<{ serverName: string, cert: string, key: string }> | null = null
-  let rebuilding = false
-
-  async function rebuildTls(entries: Array<{ serverName: string, cert: string, key: string }>): Promise<void> {
-    if (stopped || plainHttp)
-      return
-    rebuildLatest = entries // newest desired SNI set
-    if (rebuilding)
-      return // an in-flight rebuild will pick up `rebuildLatest` and converge
-    rebuilding = true
-    try {
-      while (!stopped && rebuildLatest) {
-        const target = rebuildLatest
-        rebuildLatest = null
-        debugLog('daemon', `rebuilding :443 with ${target.length} SNI cert(s)`, verbose)
-        httpsServer?.stop(false)
-        let lastErr: unknown
-        let rebound = false
-        // A slow OS port release must not permanently unbind :443. Retry with
-        // growing backoff for ~30s (25,50,100,200,400,then 500ms) instead of the
-        // old 20×25ms (=0.5s), which gave up while the old socket was still held.
-        const REBIND_MAX_ATTEMPTS = 60
-        const REBIND_BACKOFF_CAP_MS = 500
-        for (let attempt = 0; !stopped && !rebound; attempt++) {
-          try {
-            httpsServer = serveHttps(target)
-            rebound = true
-            break
-          }
-          catch (err) {
-            // EADDRINUSE while the old socket releases — back off and retry.
-            lastErr = err
-            if (attempt >= REBIND_MAX_ATTEMPTS)
-              break
-            await new Promise(resolve => setTimeout(resolve, Math.min(25 * 2 ** Math.min(attempt, 4), REBIND_BACKOFF_CAP_MS)))
-          }
-        }
-        if (!rebound)
-          log.error(`rpx: CRITICAL — could not rebind :443 after ${REBIND_MAX_ATTEMPTS} attempts issuing cert; HTTPS unbound until the next cert event or a gateway restart: ${(lastErr as Error)?.message}`)
-        // Loop: if a newer rebuild was requested mid-rebind, apply it next.
-      }
-    }
-    finally {
-      rebuilding = false
-    }
-  }
-
+  let httpsServer: ReturnType<typeof Bun.serve> | null = null
   let httpServer: ReturnType<typeof Bun.serve> | null = null
-  if (plainHttp) {
-    // Plain-HTTP gateway: the proxy handler itself answers on `httpPort` (0 =
-    // an ephemeral port, reported through the handle). No redirect, no :443.
-    httpServer = serveDualStack({
-      maxRequestBodySize: proxyMaxRequestBodySize(),
-      port: httpPort,
-      hostname,
-      reusePort: shouldReusePort(),
-      fetch(req: Request, server: unknown) {
-        return fetchHandler(req, server as ProxyServerLike)
-      },
-      websocket: wsHandler,
-      error(err: Error) {
-        debugLog('daemon', `http server error: ${err}`, verbose)
-        return new Response(`Server Error: ${err.message}`, { status: 500 })
-      },
+
+  try {
+    // Initial GC + load before binding so the very first request finds a route.
+    await gcStaleEntries(registryDir, verbose).catch((err) => {
+      debugLog('daemon', `initial gc failed: ${err}`, verbose)
     })
-  }
-  else if (httpPort > 0) {
-    httpServer = serveDualStack({
-      port: httpPort,
-      hostname,
-      fetch(req: Request) {
-        return handleHttpRedirect(req, onDemand, opts.acmeChallengeWebroot, host =>
-          daemonReactiveIssuanceAllowed(host, new Set(routingTable.keys()), name => !!onDemand?.hasServerName(name), !!supervisor))
-      },
-      error() {
-        return new Response('Bad Request', { status: 400 })
-      },
+    // Reap rpx-owned /etc/hosts lines whose dev-session owner is gone; they
+    // outrank DNS, so a leftover line hijacks the domain even after the
+    // registry entry and resolver file are cleaned up.
+    await removeStaleRpxHosts({ verbose }).catch((err) => {
+      debugLog('daemon', `stale hosts GC on start failed: ${err}`, verbose)
     })
-  }
+    const initialEntries = await readAll(registryDir, verbose)
+    rebuild(initialEntries)
 
-  if (verbose) {
-    if (plainHttp)
-      log.success(`rpx daemon listening on http://${hostname}:${httpServer?.port ?? httpPort} (https disabled)`)
-    else
-      log.success(`rpx daemon listening on https://${hostname}:${httpsPort}${httpServer ? ` (http→https on :${httpPort})` : ''}`)
-    log.info(`pid file: ${pidPath}`)
-    log.info(`registry: ${registryDir}`)
-  }
+    await reconcileStaleDevelopmentDns({ rpxDir, verbose }).catch((err) => {
+      debugLog('daemon', `DNS reconcile on start failed: ${err}`, verbose)
+    })
+    await syncDevelopmentDnsFromRegistry(initialEntries, { rpxDir, verbose, ownerPid: process.pid }).catch((err) => {
+      debugLog('daemon', `DNS setup on start failed: ${err}`, verbose)
+    })
 
-  async function syncDevTlsWithRegistry(entries: RegistryEntry[]): Promise<void> {
-    if (stopped || sniTls.length > 0 || onDemand || !devSslConfig)
-      return
-    try {
-      const refreshed = await bootstrapTls(opts, registryDir, [...onDemandCertHosts])
-      devSslConfig = refreshed
-      await rebuildTls(devTlsEntries(entries))
+    // Production per-domain SNI: serve real PEM certs (e.g. Let's Encrypt) keyed
+    // by server name on the one listener. Falls back to the dev shared cert when
+    // no usable production certs are configured.
+    let sniTls: Array<{ serverName: string, cert: string, key: string }> = []
+    if (opts.productionCerts && !plainHttp) {
+      sniTls = await buildSniTlsConfig(opts.productionCerts, verbose)
+      if (verbose && sniTls.length > 0)
+        log.info(`SNI: serving ${sniTls.length} real cert(s): ${sniTls.map(e => e.serverName).join(', ')}`)
     }
-    catch (err) {
-      debugLog('daemon', `TLS sync on registry change failed: ${err}`, verbose)
+    // LAN production mode: the local-CA leaf goes first in the SNI set (so the
+    // memory cap can never drop it) and doubles as the default context for
+    // connections that send no SNI (an IP-literal URL).
+    let defaultTls: DefaultTlsContext | null = null
+    if (opts.localCa && !plainHttp) {
+      const local = await ensureLocalCa(opts.localCa, { verbose, onDemandTls: opts.onDemandTls })
+      const localHosts = new Set(local.entries.map(e => e.serverName))
+      sniTls = [...local.entries, ...sniTls.filter(e => !localHosts.has(e.serverName))]
+      defaultTls = local.defaultTls
+      if (verbose)
+        log.info(`Local CA: ${local.leafMinted ? `minted leaf (${local.renewalReason})` : 'reusing leaf'} for ${[...localHosts].join(', ')}; valid until ${local.notAfter.toISOString()}`)
     }
-  }
+    // Real certs: a name none of them matches gets a neutral certificate, never
+    // whichever tenant's certificate Bun would otherwise default to.
+    if (!defaultTls && !plainHttp && (sniTls.length > 0 || opts.onDemandTls?.enabled))
+      defaultTls = await fallbackTlsContext(verbose)
 
-  /**
-   * Ensure the dev cert names `host` now — called when an on-demand site begins
-   * booting, so its "starting…" splash is served with a valid certificate before
-   * the site has published any route. No-op in real-SNI / on-demand-TLS modes, or
-   * when the host is already covered.
-   */
-  async function ensureHostInDevCert(host: string): Promise<void> {
-    if (stopped || sniTls.length > 0 || onDemand || !devSslConfig || !host)
-      return
-    if (onDemandCertHosts.has(host))
-      return
-    onDemandCertHosts.add(host)
-    try {
-      // Force regeneration so the host gets an EXPLICIT SAN (the cert's
-      // `*.localhost` wildcard would otherwise satisfy the coverage check while
-      // Chrome still rejects it).
-      devSslConfig = await bootstrapTls(opts, registryDir, [...onDemandCertHosts], true)
-      const entries = await readAll(registryDir, verbose)
-      await rebuildTls(devTlsEntries(entries))
+    // On-demand sites (opt-in): when a request finds no live route, resolve the
+    // host to a project, boot its dev server, and hold the request behind a
+    // "starting…" splash until the freshly-published route goes live.
+    // Hosts whose on-demand site is booting (but hasn't published a route yet) —
+    // included in the dev cert SAN so their splash has a valid certificate.
+    const onDemandCertHosts = new Set<string>()
+    let onNoRoute: OnNoRoute | undefined
+    if (opts.onDemandSites?.enabled) {
+      supervisor = new SiteSupervisor({
+        resolver: createSiteResolver(opts.onDemandSites),
+        registryDir,
+        rpxDir,
+        verbose,
+        startupTimeoutMs: opts.onDemandSites.startupTimeoutMs,
+        // The routing table is rebuilt in place on every registry change; the
+        // closure reads the current value so "is this host live yet?" stays fresh.
+        isHostRoutable: host => matchHostList(routingTable, host) !== undefined,
+        // Cover a booting host in the dev cert before its route exists.
+        onSiteActivating: (host) => { void ensureHostInDevCert(host) },
+      })
+      onNoRoute = async (host, _pathname, req) => {
+        const status = await supervisor!.onRequest(host, req)
+        switch (status.kind) {
+          case 'ready':
+            return { retry: true }
+          case 'starting':
+            return renderStartingPage({ host: status.host, sinceMs: status.sinceMs, logTail: status.logTail })
+          case 'failed':
+            onDemandCertHosts.delete(host.toLowerCase())
+            return renderFailedPage({ host: status.host, error: status.error, logTail: status.logTail })
+          case 'unknown':
+          default:
+            return undefined
+        }
+      }
+      if (verbose)
+        log.info('rpx: on-demand sites enabled')
     }
-    catch (err) {
-      debugLog('daemon', `dev cert refresh for ${host} failed: ${err}`, verbose)
+
+    const fetchHandler = createProxyFetchHandler(getRoute, verbose, onNoRoute)
+    const wsHandler = createProxyWebSocketHandler(verbose)
+
+    // Bootstrap the dev shared cert once when there's no real SNI set, so a single
+    // SNI listener with on-demand can still answer hosts that aren't covered yet.
+    let devSslConfig: SSLConfig | null = null
+    if (!plainHttp && sniTls.length === 0)
+      devSslConfig = await bootstrapTls(opts, registryDir)
+
+    // On-demand TLS manager (opt-in). Holds the live SNI set; lazily issues real
+    // certs for approved unknown hosts via ACME http-01 served from our :80
+    // listener (Bun can't issue at handshake time — see on-demand.ts header).
+    const onDemandCfg = opts.onDemandTls
+    const onDemand: OnDemandCertManager | null = onDemandCfg?.enabled && !plainHttp
+      ? new OnDemandCertManager({
+          config: onDemandCfg,
+          certsDir: onDemandCfg.certsDir ?? opts.productionCerts?.certsDir ?? path.join(rpxDir, 'on-demand-certs'),
+          initial: sniTls,
+          verbose,
+          // A supervised production process restarts after the PEM is safely on
+          // disk. Local foreground use keeps the sub-second in-process rebind.
+          onCertAdded: (entries) => {
+            if (resolveCertificateReloadStrategy() === 'restart') {
+              debugLog('on-demand', 'certificate installed; restarting supervised gateway to reload TLS', verbose)
+              setTimeout(() => process.kill(process.pid, 'SIGTERM'), 10).unref()
+            }
+            else {
+              void rebuildTls(entries)
+            }
+          },
+        })
+      : null
+
+    /** Build the TLS option for Bun.serve from the current SNI set (or dev cert). */
+    function tlsFor(entries: Array<{ serverName: string, cert: string, key: string }>): Bun.TLSOptions | Bun.TLSOptions[] {
+      if (entries.length > 0)
+        return buildListenerTls({ sni: entries, defaultTls, maxTlsContexts: opts.maxTlsContexts, verbose })
+      // No real certs: fall back to the dev self-signed shared cert.
+      return withLowMemoryTls({
+        key: devSslConfig!.key,
+        cert: devSslConfig!.cert,
+        ca: devSslConfig!.ca,
+        requestCert: false,
+        rejectUnauthorized: false,
+      })
     }
-  }
 
-  const watcher = watchRegistry(
-    (entries) => {
-      rebuild(entries)
-      void syncDevTlsWithRegistry(entries)
-      syncDevelopmentDnsFromRegistry(entries, { rpxDir, verbose, ownerPid: process.pid }).catch((err) => {
-        debugLog('daemon', `DNS sync on registry change failed: ${err}`, verbose)
-      })
-    },
-    { dir: registryDir, verbose },
-  )
+    /** (Re)create the :443 listener. Factored so on-demand can rebuild it. */
+    function serveHttps(entries: Array<{ serverName: string, cert: string, key: string }>): ReturnType<typeof Bun.serve> {
+      const tls = tlsFor(entries)
+      return serveDualStack({
+        maxRequestBodySize: proxyMaxRequestBodySize(),
+        idleTimeout: proxyIdleTimeout(),
+        port: httpsPort,
+        hostname,
+        // Opt-in (RPX_REUSE_PORT): multi-instance :443 sharing on Linux. Off by
+        // default — see shouldReusePort(). rpx never spawns its own cluster.
+        reusePort: shouldReusePort(),
+        tls,
+        // Opt-in (RPX_HTTP2): h2 over ALPN beside HTTP/1.1. See shouldServeHttp2().
+        ...http2ServeOptions(tls),
+        fetch(req: Request, server: unknown) {
+          return fetchHandler(req, server as ProxyServerLike)
+        },
+        websocket: wsHandler,
+        error(err: Error) {
+          debugLog('daemon', `https server error: ${err}`, verbose)
+          return new Response(`Server Error: ${err.message}`, { status: 500 })
+        },
+      }, hostnameIsDefault, verbose)
+    }
 
-  const gcInterval = setInterval(() => {
-    gcStaleEntries(registryDir, verbose)
-      .then((removed) => {
-        if (removed > 0)
-          debugLog('daemon', `gc reaped ${removed} stale entries`, verbose)
-      })
-      .catch((err) => {
-        debugLog('daemon', `periodic gc failed: ${err}`, verbose)
-      })
-    removeStaleRpxHosts({ verbose })
-      .then((removed) => {
-        if (removed.length > 0)
-          debugLog('daemon', `gc reaped stale hosts entries: ${removed.join(', ')}`, verbose)
-      })
-      .catch((err) => {
-        debugLog('daemon', `periodic hosts gc failed: ${err}`, verbose)
-      })
-  }, gcIntervalMs)
-  // Don't keep the event loop alive just for GC.
-  if (typeof gcInterval.unref === 'function')
-    gcInterval.unref()
+    const registryHostsForTls = (entries: RegistryEntry[]) =>
+      [...new Set(entries.map(e => e.to).filter(Boolean))]
 
-  let stopped = false
-  let resolveDone!: () => void
-  const done = new Promise<void>((r) => { resolveDone = r })
+    const devSanHosts = (entries: RegistryEntry[]) => {
+      // Prune any on-demand cert hosts that are no longer tracked by the supervisor
+      // and not in the registry, preventing unbounded SAN growth.
+      if (supervisor) {
+        const activeSites = new Set(supervisor.list().map(s => s.host.toLowerCase()))
+        for (const h of onDemandCertHosts) {
+          if (!activeSites.has(h))
+            onDemandCertHosts.delete(h)
+        }
+      }
+      return [...new Set([...registryHostsForTls(entries), ...onDemandCertHosts, 'rpx.localhost'])].sort()
+    }
 
-  async function stop(): Promise<void> {
-    if (stopped)
+    const devTlsEntries = (entries: RegistryEntry[]) => {
+      if (!devSslConfig)
+        return sniTls
+      return devSslToSniEntries(devSanHosts(entries), devSslConfig)
+    }
+
+    let lastDevSanKey = devSanHosts(initialEntries).join(',')
+
+    httpsServer = plainHttp
+      ? null
+      : serveHttps(
+          onDemand
+            ? onDemand.sniEntries()
+            : (sniTls.length > 0 ? sniTls : devTlsEntries(initialEntries)),
+        )
+
+    // Single-flight rebuild state. Concurrent on-demand issuances must never run
+    // two `stop(false)`/`serveHttps()` swaps at once (they'd race the `httpsServer`
+    // reference and could leave :443 unbound or serving a stale SNI set). Instead
+    // we record the newest desired set and let one in-flight rebuild converge to it.
+    let rebuildLatest: Array<{ serverName: string, cert: string, key: string }> | null = null
+    let rebuilding = false
+
+    async function rebuildTls(entries: Array<{ serverName: string, cert: string, key: string }>): Promise<void> {
+      if (stopped || plainHttp)
+        return
+      rebuildLatest = entries // newest desired SNI set
+      if (rebuilding)
+        return // an in-flight rebuild will pick up `rebuildLatest` and converge
+      rebuilding = true
+      try {
+        while (!stopped && rebuildLatest) {
+          const target = rebuildLatest
+          rebuildLatest = null
+          debugLog('daemon', `rebuilding :443 with ${target.length} SNI cert(s)`, verbose)
+          httpsServer?.stop(false)
+          let lastErr: unknown
+          let rebound = false
+          const REBIND_MAX_ATTEMPTS = 60
+          const REBIND_BACKOFF_CAP_MS = 500
+          for (let attempt = 0; !stopped && !rebound; attempt++) {
+            try {
+              httpsServer = serveHttps(target)
+              rebound = true
+              break
+            }
+            catch (err) {
+              // EADDRINUSE while the old socket releases — back off and retry.
+              lastErr = err
+              if (attempt >= REBIND_MAX_ATTEMPTS)
+                break
+              await new Promise(resolve => setTimeout(resolve, Math.min(25 * 2 ** Math.min(attempt, 4), REBIND_BACKOFF_CAP_MS)))
+            }
+          }
+          if (!rebound)
+            log.error(`rpx: CRITICAL — could not rebind :443 after ${REBIND_MAX_ATTEMPTS} attempts issuing cert; HTTPS unbound until the next cert event or a gateway restart: ${(lastErr as Error)?.message}`)
+        }
+      }
+      finally {
+        rebuilding = false
+      }
+    }
+
+    const boundHttpsPort = httpsServer && typeof httpsServer.port === 'number' ? httpsServer.port : (plainHttp ? 0 : httpsPort)
+
+    if (plainHttp) {
+      // Plain-HTTP gateway: the proxy handler itself answers on `httpPort` (0 =
+      // an ephemeral port, reported through the handle). No redirect, no :443.
+      httpServer = serveDualStack({
+        maxRequestBodySize: proxyMaxRequestBodySize(),
+        idleTimeout: proxyIdleTimeout(),
+        port: httpPort,
+        hostname,
+        reusePort: shouldReusePort(),
+        fetch(req: Request, server: unknown) {
+          return fetchHandler(req, server as ProxyServerLike)
+        },
+        websocket: wsHandler,
+        error(err: Error) {
+          debugLog('daemon', `http server error: ${err}`, verbose)
+          return new Response(`Server Error: ${err.message}`, { status: 500 })
+        },
+      }, hostnameIsDefault, verbose)
+    }
+    else if (httpPort > 0) {
+      httpServer = serveDualStack({
+        port: httpPort,
+        hostname,
+        fetch(req: Request) {
+          return handleHttpRedirect(
+            req,
+            onDemand,
+            opts.acmeChallengeWebroot,
+            host => daemonReactiveIssuanceAllowed(host, new Set(routingTable.keys()), name => !!onDemand?.hasServerName(name), !!supervisor),
+            boundHttpsPort,
+          )
+        },
+        error() {
+          return new Response('Bad Request', { status: 400 })
+        },
+      }, hostnameIsDefault, verbose)
+    }
+
+    if (verbose) {
+      if (plainHttp)
+        log.success(`rpx daemon listening on http://${hostname}:${httpServer?.port ?? httpPort} (https disabled)`)
+      else
+        log.success(`rpx daemon listening on https://${hostname}:${boundHttpsPort}${httpServer ? ` (http→https on :${httpPort})` : ''}`)
+      log.info(`pid file: ${pidPath}`)
+      log.info(`registry: ${registryDir}`)
+    }
+
+    // Single-flight dev TLS sync queue: prevents overlapping `bootstrapTls` calls
+    // and skips rebinding :443 when the SAN host set has not actually changed.
+    let devTlsSyncInFlight = false
+    let devTlsPending: { entries: RegistryEntry[], force: boolean } | null = null
+
+    async function syncDevTlsWithRegistry(entries: RegistryEntry[], force = false): Promise<void> {
+      if (stopped || sniTls.length > 0 || onDemand || !devSslConfig)
+        return
+      const nextSanKey = devSanHosts(entries).join(',')
+      if (!force && nextSanKey === lastDevSanKey)
+        return
+      devTlsPending = { entries, force: force || Boolean(devTlsPending?.force) }
+      if (devTlsSyncInFlight)
+        return
+      devTlsSyncInFlight = true
+      try {
+        while (!stopped && devTlsPending) {
+          const batch = devTlsPending
+          devTlsPending = null
+          const sanKey = devSanHosts(batch.entries).join(',')
+          if (!batch.force && sanKey === lastDevSanKey)
+            continue
+          const refreshed = await bootstrapTls(opts, registryDir, [...onDemandCertHosts], batch.force)
+          devSslConfig = refreshed
+          lastDevSanKey = sanKey
+          await rebuildTls(devTlsEntries(batch.entries))
+        }
+      }
+      catch (err) {
+        debugLog('daemon', `TLS sync on registry change failed: ${err}`, verbose)
+      }
+      finally {
+        devTlsSyncInFlight = false
+      }
+    }
+
+    /**
+     * Ensure the dev cert names `host` now — called when an on-demand site begins
+     * booting, so its "starting…" splash is served with a valid certificate before
+     * the site has published any route. No-op in real-SNI / on-demand-TLS modes, or
+     * when the host is already covered.
+     */
+    async function ensureHostInDevCert(host: string): Promise<void> {
+      if (stopped || sniTls.length > 0 || onDemand || !devSslConfig || !host)
+        return
+      const normalized = host.toLowerCase()
+      if (onDemandCertHosts.has(normalized))
+        return
+      onDemandCertHosts.add(normalized)
+      try {
+        const entries = await readAll(registryDir, verbose)
+        await syncDevTlsWithRegistry(entries, true)
+      }
+      catch (err) {
+        debugLog('daemon', `dev cert refresh for ${normalized} failed: ${err}`, verbose)
+      }
+    }
+
+    const watcher = watchRegistry(
+      (entries) => {
+        rebuild(entries)
+        void syncDevTlsWithRegistry(entries)
+        syncDevelopmentDnsFromRegistry(entries, { rpxDir, verbose, ownerPid: process.pid }).catch((err) => {
+          debugLog('daemon', `DNS sync on registry change failed: ${err}`, verbose)
+        })
+      },
+      { dir: registryDir, verbose },
+    )
+
+    let gcInFlight = false
+    const gcInterval = setInterval(() => {
+      if (gcInFlight || stopped)
+        return
+      gcInFlight = true
+      Promise.allSettled([
+        gcStaleEntries(registryDir, verbose)
+          .then((removed) => {
+            if (removed > 0)
+              debugLog('daemon', `gc reaped ${removed} stale entries`, verbose)
+          })
+          .catch((err) => {
+            debugLog('daemon', `periodic gc failed: ${err}`, verbose)
+          }),
+        removeStaleRpxHosts({ verbose })
+          .then((removed) => {
+            if (removed.length > 0)
+              debugLog('daemon', `gc reaped stale hosts entries: ${removed.join(', ')}`, verbose)
+          })
+          .catch((err) => {
+            debugLog('daemon', `periodic hosts gc failed: ${err}`, verbose)
+          }),
+      ]).finally(() => {
+        gcInFlight = false
+      })
+    }, gcIntervalMs)
+    // Don't keep the event loop alive just for GC.
+    if (typeof gcInterval.unref === 'function')
+      gcInterval.unref()
+
+    let stopped = false
+    let resolveDone!: () => void
+    const done = new Promise<void>((r) => { resolveDone = r })
+
+    const onSignal = (sig: NodeJS.Signals) => {
+      debugLog('daemon', `received ${sig}, shutting down`, verbose)
+      stop().catch(() => {})
+    }
+
+    async function stop(): Promise<void> {
+      if (stopped)
+        return done
+      stopped = true
+      detachSignal('SIGINT', onSignal)
+      detachSignal('SIGTERM', onSignal)
+      clearInterval(gcInterval)
+      watcher.close()
+      // Stop any on-demand sites we booted (and deregister their routes) before
+      // tearing the listeners down.
+      await supervisor?.stopAll().catch((err) => {
+        debugLog('daemon', `site supervisor stopAll failed: ${err}`, verbose)
+      })
+      // `stop(false)` lets in-flight requests drain before closing the listener.
+      httpsServer?.stop(false)
+      httpServer?.stop(false)
+      await tearDownDevelopmentDns({ rpxDir, verbose }).catch((err) => {
+        debugLog('daemon', `DNS teardown failed: ${err}`, verbose)
+      })
+      pruneRegistryUpstreamPools(new Set(), upstreamPools)
+      await releaseDaemonLock(rpxDir, process.pid)
+      if (verbose)
+        log.info('rpx daemon stopped')
+      resolveDone()
       return done
-    stopped = true
-    clearInterval(gcInterval)
-    watcher.close()
-    // Stop any on-demand sites we booted (and deregister their routes) before
-    // tearing the listeners down.
-    await supervisor?.stopAll().catch((err) => {
-      debugLog('daemon', `site supervisor stopAll failed: ${err}`, verbose)
-    })
-    // `stop(false)` lets in-flight requests drain before closing the listener.
-    httpsServer?.stop(false)
-    httpServer?.stop(false)
-    await tearDownDevelopmentDns({ rpxDir, verbose }).catch((err) => {
-      debugLog('daemon', `DNS teardown failed: ${err}`, verbose)
-    })
-    pruneRegistryUpstreamPools(new Set())
-    await releaseDaemonLock(rpxDir)
-    if (verbose)
-      log.info('rpx daemon stopped')
-    resolveDone()
-    return done
-  }
+    }
 
-  const onSignal = (sig: NodeJS.Signals) => {
-    debugLog('daemon', `received ${sig}, shutting down`, verbose)
-    stop().catch(() => {})
-  }
-  process.once('SIGINT', onSignal)
-  process.once('SIGTERM', onSignal)
+    process.once('SIGINT', onSignal)
+    process.once('SIGTERM', onSignal)
 
-  return {
-    stop,
-    done,
-    httpsPort: httpsServer && typeof httpsServer.port === 'number' ? httpsServer.port : (plainHttp ? 0 : httpsPort),
-    httpPort: httpServer && typeof httpServer.port === 'number' ? httpServer.port : httpPort,
-    pidPath,
-    ensureCert: (host: string) => (onDemand ? onDemand.ensureCert(host) : Promise.resolve(false)),
-    listSites: () => supervisor?.list() ?? [],
+    return {
+      stop,
+      done,
+      httpsPort: boundHttpsPort,
+      httpPort: httpServer && typeof httpServer.port === 'number' ? httpServer.port : httpPort,
+      pidPath,
+      ensureCert: (host: string) => (onDemand ? onDemand.ensureCert(host) : Promise.resolve(false)),
+      listSites: () => supervisor?.list() ?? [],
+    }
+  }
+  catch (err) {
+    // Clean up any partially-initialized resources and release the PID lock on startup failure.
+    await supervisor?.stopAll().catch(() => {})
+    httpsServer?.stop(true)
+    httpServer?.stop(true)
+    pruneRegistryUpstreamPools(new Set(), upstreamPools)
+    await releaseDaemonLock(rpxDir, process.pid).catch(() => {})
+    throw err
   }
 }
 
@@ -1069,6 +1233,7 @@ interface WorkerCtx {
   registryDir: string
   httpsPort: number
   hostname: string
+  hostnameIsDefault?: boolean
   verbose: boolean
 }
 
@@ -1091,12 +1256,22 @@ function clusterSniPath(rpxDir: string): string {
   return path.join(rpxDir, 'cluster-sni.json')
 }
 
-/** Atomically publish the current cert material so a worker never reads a partial file. */
+/**
+ * Atomically publish the current cert+key material with mode `0600` so private
+ * keys are never world-readable and workers never read a partial file.
+ */
 async function writeClusterSni(rpxDir: string, sni: SniEntry[], dev: ClusterSni['dev'], defaultTls: DefaultTlsContext | null = null): Promise<void> {
   const target = clusterSniPath(rpxDir)
-  const tmp = `${target}.${process.pid}.tmp`
-  await fsp.writeFile(tmp, JSON.stringify({ sni, dev, defaultTls } satisfies ClusterSni), 'utf8')
-  await fsp.rename(tmp, target)
+  const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`
+  try {
+    await fsp.writeFile(tmp, JSON.stringify({ sni, dev, defaultTls } satisfies ClusterSni), { encoding: 'utf8', mode: 0o600 })
+    await fsp.chmod(tmp, 0o600).catch(() => {})
+    await fsp.rename(tmp, target)
+  }
+  catch (err) {
+    await fsp.unlink(tmp).catch(() => {})
+    throw err
+  }
 }
 
 async function readClusterSni(rpxDir: string): Promise<ClusterSni> {
@@ -1144,13 +1319,15 @@ function workerSpawnCommand(): string[] {
 export async function runDaemonWorker(ctx: WorkerCtx): Promise<DaemonHandle> {
   installDaemonCrashGuards()
   const { rpxDir, registryDir, httpsPort, hostname, verbose } = ctx
+  const hostnameIsDefault = ctx.hostnameIsDefault ?? hostname === '::'
+  const upstreamPools = new Map<string, UpstreamPool>()
 
   let routingTable: HostRoutes<ProxyRoute> = new Map()
   const getRoute = (host: string, pathname: string): ProxyRoute | undefined =>
     matchHostRoute(routingTable, host, pathname)
   const rebuild = (entries: RegistryEntry[]): void => {
-    routingTable = buildHostRoutes(entries.map(e => ({ host: e.to, path: e.path, route: entryToRoute(e) })))
-    pruneRegistryUpstreamPools(new Set(entries.map(e => e.id)))
+    routingTable = buildHostRoutes(entries.map(e => ({ host: e.to, path: e.path, route: entryToRoute(e, upstreamPools) })))
+    pruneRegistryUpstreamPools(new Set(entries.map(e => e.id)), upstreamPools)
   }
   rebuild(await readAll(registryDir, verbose))
 
@@ -1158,8 +1335,9 @@ export async function runDaemonWorker(ctx: WorkerCtx): Promise<DaemonHandle> {
   const wsHandler = createProxyWebSocketHandler(verbose)
 
   let stopped = false
-  const serve = (cfg: ClusterSni, tls = clusterTlsFor(cfg)): ReturnType<typeof Bun.serve> => Bun.serve({
+  const serve = (cfg: ClusterSni, tls = clusterTlsFor(cfg)): ReturnType<typeof Bun.serve> => serveDualStack({
     maxRequestBodySize: proxyMaxRequestBodySize(),
+    idleTimeout: proxyIdleTimeout(),
     port: httpsPort,
     hostname,
     reusePort: true, // workers share :443; the kernel load-balances (on Linux)
@@ -1173,67 +1351,74 @@ export async function runDaemonWorker(ctx: WorkerCtx): Promise<DaemonHandle> {
       debugLog('daemon', `worker https error: ${err}`, verbose)
       return new Response(`Server Error: ${err.message}`, { status: 500 })
     },
-  })
+  }, hostnameIsDefault, verbose)
 
   let httpsServer = serve(await readClusterSni(rpxDir))
 
-  // Bun can't hot-swap TLS, so reload = tear down + re-bind with the new certs
-  // (same approach as the solo daemon's rebuildTls). reusePort keeps the rebind
-  // from racing sibling workers off the port.
+  // Single-flight SIGHUP TLS reload so concurrent SIGHUP bursts cannot leak listeners.
+  let reloadInFlight = false
+  let reloadQueued = false
+
   async function reloadTls(): Promise<void> {
     if (stopped)
       return
-    const cfg = await readClusterSni(rpxDir)
-    // reusePort lets us bind the NEW listener *before* tearing the old one down,
-    // so there is never a window with no listener on :443 (atomic swap). A SIGHUP
-    // storm across siblings can't briefly black-hole the port any more.
-    let next: ReturnType<typeof Bun.serve> | null = null
-    for (let attempt = 0; attempt < 20 && !stopped; attempt++) {
-      try {
-        next = serve(cfg)
-        break
-      }
-      catch {
-        await new Promise(resolve => setTimeout(resolve, 25))
-      }
-    }
-    if (!next) {
-      debugLog('daemon', 'worker reloadTls: could not bind new listener; keeping current', verbose)
+    reloadQueued = true
+    if (reloadInFlight)
       return
+    reloadInFlight = true
+    try {
+      while (!stopped && reloadQueued) {
+        reloadQueued = false
+        const cfg = await readClusterSni(rpxDir)
+        let next: ReturnType<typeof Bun.serve> | null = null
+        for (let attempt = 0; attempt < 20 && !stopped; attempt++) {
+          try {
+            next = serve(cfg)
+            break
+          }
+          catch {
+            await new Promise(resolve => setTimeout(resolve, 25))
+          }
+        }
+        if (!next) {
+          debugLog('daemon', 'worker reloadTls: could not bind new listener; keeping current', verbose)
+          continue
+        }
+        if (stopped) {
+          next.stop(true)
+          return
+        }
+        const old = httpsServer
+        httpsServer = next
+        old.stop(false) // drain the old listener now that the new one is live
+      }
     }
-    const old = httpsServer
-    httpsServer = next
-    old.stop(false) // drain the old listener now that the new one is live
+    finally {
+      reloadInFlight = false
+    }
   }
 
   const watcher = watchRegistry(entries => rebuild(entries), { dir: registryDir, verbose })
   const onHup = (): void => { reloadTls().catch(() => {}) }
   process.on('SIGHUP', onHup)
-  // `stop()` must never throw while tearing down. The listener API is not
-  // guaranteed to still be there — an embedder (or another test in the same
-  // process) can replace `process` with a stub that has `on` but not
-  // `removeListener`/`off`, and an exception here abandons the rest of the
-  // teardown: the watcher stays open and the :443 listener is never drained.
-  const detachHup = (): void => {
-    const remove = (process as Partial<NodeJS.Process>).removeListener ?? (process as Partial<NodeJS.Process>).off
-    if (typeof remove === 'function')
-      remove.call(process, 'SIGHUP', onHup)
-  }
 
   let resolveDone!: () => void
   const done = new Promise<void>((r) => { resolveDone = r })
+  const onSignal = (): void => { stop().then(() => process.exit(0)).catch(() => process.exit(0)) }
+
   async function stop(): Promise<void> {
     if (stopped)
       return done
     stopped = true
-    detachHup()
+    detachSignal('SIGHUP', onHup)
+    detachSignal('SIGTERM', onSignal)
+    detachSignal('SIGINT', onSignal)
     watcher.close()
     httpsServer.stop(false)
-    pruneRegistryUpstreamPools(new Set())
+    pruneRegistryUpstreamPools(new Set(), upstreamPools)
     resolveDone()
     return done
   }
-  const onSignal = (): void => { stop().then(() => process.exit(0)).catch(() => process.exit(0)) }
   process.once('SIGTERM', onSignal)
   process.once('SIGINT', onSignal)
 
@@ -1261,210 +1446,253 @@ export async function runDaemonWorker(ctx: WorkerCtx): Promise<DaemonHandle> {
 async function runDaemonCoordinator(opts: DaemonOptions, ctx: CoordinatorCtx): Promise<DaemonHandle> {
   installDaemonCrashGuards()
   const { rpxDir, registryDir, httpsPort, httpPort, hostname, verbose, gcIntervalMs, workers } = ctx
+  const hostnameIsDefault = ctx.hostnameIsDefault ?? hostname === '::'
   const pidPath = await acquireDaemonLock(rpxDir)
 
-  // Bootstrap certs to disk + assemble the initial SNI set.
-  let sniTls: SniEntry[] = []
-  if (opts.productionCerts)
-    sniTls = await buildSniTlsConfig(opts.productionCerts, verbose)
-  let defaultTls: DefaultTlsContext | null = null
-  if (opts.localCa) {
-    const local = await ensureLocalCa(opts.localCa, { verbose, onDemandTls: opts.onDemandTls })
-    const localHosts = new Set(local.entries.map(e => e.serverName))
-    sniTls = [...local.entries, ...sniTls.filter(e => !localHosts.has(e.serverName))]
-    defaultTls = local.defaultTls
-  }
-  if (!defaultTls && (sniTls.length > 0 || opts.onDemandTls?.enabled))
-    defaultTls = await fallbackTlsContext(verbose)
-  let devSslConfig: SSLConfig | null = null
-  if (sniTls.length === 0)
-    devSslConfig = await bootstrapTls(opts, registryDir)
-  const dev: ClusterSni['dev'] = devSslConfig
-    ? { key: devSslConfig.key, cert: devSslConfig.cert, ca: Array.isArray(devSslConfig.ca) ? devSslConfig.ca.join('\n') : devSslConfig.ca }
-    : null
-
-  let stopped = false
+  let httpServer: ReturnType<typeof Bun.serve> | null = null
+  let watcher: ReturnType<typeof watchRegistry> | null = null
+  let gcInterval: ReturnType<typeof setInterval> | null = null
   const procs: import('bun').Subprocess[] = []
-  function signalWorkers(sig: NodeJS.Signals): void {
-    for (const p of procs) {
-      try { p.kill(sig) }
-      catch { /* already gone */ }
-    }
-  }
-  /** Republish certs (capped at `maxTlsContexts`) then tell workers to reload. */
-  async function publishSni(entries: SniEntry[]): Promise<void> {
-    await writeClusterSni(rpxDir, capTlsContexts(entries, opts.maxTlsContexts, verbose), dev, defaultTls)
-    signalWorkers('SIGHUP')
-  }
+  const respawnTimers = new Set<ReturnType<typeof setTimeout>>()
 
-  // On-demand TLS lives on the coordinator (it owns :80 + ACME). New certs are
-  // republished to the workers.
-  const onDemandCfg = opts.onDemandTls
-  const onDemand: OnDemandCertManager | null = onDemandCfg?.enabled
-    ? new OnDemandCertManager({
-        config: onDemandCfg,
-        certsDir: onDemandCfg.certsDir ?? opts.productionCerts?.certsDir ?? path.join(rpxDir, 'on-demand-certs'),
-        initial: sniTls,
-        verbose,
-        onCertAdded: (entries) => {
-          if (resolveCertificateReloadStrategy() === 'restart') {
-            debugLog('on-demand', 'certificate installed; restarting supervised gateway to reload TLS', verbose)
-            setTimeout(() => process.kill(process.pid, 'SIGTERM'), 10).unref()
+  try {
+    // Bootstrap certs to disk + assemble the initial SNI set.
+    let sniTls: SniEntry[] = []
+    if (opts.productionCerts)
+      sniTls = await buildSniTlsConfig(opts.productionCerts, verbose)
+    let defaultTls: DefaultTlsContext | null = null
+    if (opts.localCa) {
+      const local = await ensureLocalCa(opts.localCa, { verbose, onDemandTls: opts.onDemandTls })
+      const localHosts = new Set(local.entries.map(e => e.serverName))
+      sniTls = [...local.entries, ...sniTls.filter(e => !localHosts.has(e.serverName))]
+      defaultTls = local.defaultTls
+    }
+    if (!defaultTls && (sniTls.length > 0 || opts.onDemandTls?.enabled))
+      defaultTls = await fallbackTlsContext(verbose)
+    let devSslConfig: SSLConfig | null = null
+    if (sniTls.length === 0)
+      devSslConfig = await bootstrapTls(opts, registryDir)
+    const dev: ClusterSni['dev'] = devSslConfig
+      ? { key: devSslConfig.key, cert: devSslConfig.cert, ca: Array.isArray(devSslConfig.ca) ? devSslConfig.ca.join('\n') : devSslConfig.ca }
+      : null
+
+    let stopped = false
+    function signalWorkers(sig: NodeJS.Signals): void {
+      for (const p of procs) {
+        try { p.kill(sig) }
+        catch { /* already gone */ }
+      }
+    }
+    /** Republish certs (capped at `maxTlsContexts`) then tell workers to reload. */
+    async function publishSni(entries: SniEntry[]): Promise<void> {
+      await writeClusterSni(rpxDir, capTlsContexts(entries, opts.maxTlsContexts, verbose), dev, defaultTls)
+      signalWorkers('SIGHUP')
+    }
+
+    // On-demand TLS lives on the coordinator (it owns :80 + ACME). New certs are
+    // republished to the workers.
+    const onDemandCfg = opts.onDemandTls
+    const onDemand: OnDemandCertManager | null = onDemandCfg?.enabled
+      ? new OnDemandCertManager({
+          config: onDemandCfg,
+          certsDir: onDemandCfg.certsDir ?? opts.productionCerts?.certsDir ?? path.join(rpxDir, 'on-demand-certs'),
+          initial: sniTls,
+          verbose,
+          onCertAdded: (entries) => {
+            if (resolveCertificateReloadStrategy() === 'restart') {
+              debugLog('on-demand', 'certificate installed; restarting supervised gateway to reload TLS', verbose)
+              setTimeout(() => process.kill(process.pid, 'SIGTERM'), 10).unref()
+            }
+            else {
+              void publishSni(entries)
+            }
+          },
+        })
+      : null
+
+    await writeClusterSni(rpxDir, capTlsContexts(onDemand ? onDemand.sniEntries() : sniTls, opts.maxTlsContexts, verbose), dev, defaultTls)
+
+    // DNS + hosts + registry GC (workers handle routing themselves).
+    const initialEntries = await readAll(registryDir, verbose)
+    // Routed hosts, for the reactive-issuance gate on :80 (workers route).
+    let routeHosts = new Set(initialEntries.map(e => e.to).filter(Boolean))
+    await reconcileStaleDevelopmentDns({ rpxDir, verbose }).catch((err) => {
+      debugLog('daemon', `DNS reconcile on start failed: ${err}`, verbose)
+    })
+    await syncDevelopmentDnsFromRegistry(initialEntries, { rpxDir, verbose, ownerPid: process.pid }).catch((err) => {
+      debugLog('daemon', `DNS setup on start failed: ${err}`, verbose)
+    })
+    await gcStaleEntries(registryDir, verbose).catch(() => {})
+    await removeStaleRpxHosts({ verbose }).catch(() => {})
+    watcher = watchRegistry(
+      (entries) => {
+        routeHosts = new Set(entries.map(e => e.to).filter(Boolean))
+        syncDevelopmentDnsFromRegistry(entries, { rpxDir, verbose, ownerPid: process.pid }).catch((err) => {
+          debugLog('daemon', `DNS sync on registry change failed: ${err}`, verbose)
+        })
+      },
+      { dir: registryDir, verbose },
+    )
+    let gcInFlight = false
+    gcInterval = setInterval(() => {
+      if (gcInFlight || stopped)
+        return
+      gcInFlight = true
+      Promise.allSettled([
+        gcStaleEntries(registryDir, verbose).catch(() => {}),
+        removeStaleRpxHosts({ verbose }).catch(() => {}),
+      ]).finally(() => {
+        gcInFlight = false
+      })
+    }, gcIntervalMs)
+    gcInterval.unref?.()
+
+    // :80 — ACME http-01 challenges + HTTP→HTTPS redirect (kicks off on-demand).
+    if (httpPort > 0) {
+      httpServer = serveDualStack({
+        port: httpPort,
+        hostname,
+        fetch(req: Request) {
+          return handleHttpRedirect(
+            req,
+            onDemand,
+            opts.acmeChallengeWebroot,
+            host => daemonReactiveIssuanceAllowed(host, routeHosts, name => !!onDemand?.hasServerName(name)),
+            httpsPort,
+          )
+        },
+        error() {
+          return new Response('Bad Request', { status: 400 })
+        },
+      }, hostnameIsDefault, verbose)
+    }
+
+    const MAX_RESTARTS = 10
+    const RESTART_WINDOW_MS = 60_000
+    const MAX_BACKOFF_MS = 30_000
+    let restartCount = 0
+    let restartWindowStart = Date.now()
+
+    // Spawn (and keep alive) the workers.
+    function spawnWorker(): void {
+      if (stopped)
+        return
+      const env: Record<string, string> = {
+        ...process.env as Record<string, string>,
+        RPX_DAEMON_WORKER: '1',
+        RPX_WORKERS: '1', // the child must not recurse into coordinator mode
+        RPX_WORKER_RPXDIR: rpxDir,
+        RPX_WORKER_REGISTRYDIR: registryDir,
+        RPX_WORKER_HTTPSPORT: String(httpsPort),
+        RPX_WORKER_HOSTNAME: hostname,
+        RPX_WORKER_VERBOSE: verbose ? '1' : '0',
+      }
+      const proc = Bun.spawn(workerSpawnCommand(), {
+        env,
+        stdout: 'inherit',
+        stderr: 'inherit',
+        stdin: 'ignore',
+        onExit(exited, code) {
+          if (stopped)
+            return
+          const idx = procs.indexOf(exited)
+          if (idx !== -1)
+            procs.splice(idx, 1)
+
+          const now = Date.now()
+          if (now - restartWindowStart > RESTART_WINDOW_MS) {
+            restartWindowStart = now
+            restartCount = 0
           }
-          else {
-            void publishSni(entries)
+          restartCount++
+          if (restartCount > MAX_RESTARTS) {
+            log.error(`rpx: worker keeps exiting (code ${code}); giving up after ${MAX_RESTARTS} restarts in ${Math.round(RESTART_WINDOW_MS / 1000)}s`)
+            return
           }
+          const backoff = Math.min(MAX_BACKOFF_MS, 100 * 2 ** Math.min(restartCount, 8))
+          debugLog('daemon', `worker exited (code ${code}); respawning in ${backoff}ms (restart ${restartCount}/${MAX_RESTARTS})`, verbose)
+          const t = setTimeout(() => {
+            respawnTimers.delete(t)
+            spawnWorker()
+          }, backoff)
+          respawnTimers.add(t)
+          t.unref?.()
         },
       })
-    : null
-
-  await writeClusterSni(rpxDir, capTlsContexts(onDemand ? onDemand.sniEntries() : sniTls, opts.maxTlsContexts, verbose), dev, defaultTls)
-
-  // DNS + hosts + registry GC (workers handle routing themselves).
-  const initialEntries = await readAll(registryDir, verbose)
-  // Routed hosts, for the reactive-issuance gate on :80 (workers route).
-  let routeHosts = new Set(initialEntries.map(e => e.to).filter(Boolean))
-  await reconcileStaleDevelopmentDns({ rpxDir, verbose }).catch((err) => {
-    debugLog('daemon', `DNS reconcile on start failed: ${err}`, verbose)
-  })
-  await syncDevelopmentDnsFromRegistry(initialEntries, { rpxDir, verbose, ownerPid: process.pid }).catch((err) => {
-    debugLog('daemon', `DNS setup on start failed: ${err}`, verbose)
-  })
-  await gcStaleEntries(registryDir, verbose).catch(() => {})
-  await removeStaleRpxHosts({ verbose }).catch(() => {})
-  const watcher = watchRegistry(
-    (entries) => {
-      routeHosts = new Set(entries.map(e => e.to).filter(Boolean))
-      syncDevelopmentDnsFromRegistry(entries, { rpxDir, verbose, ownerPid: process.pid }).catch((err) => {
-        debugLog('daemon', `DNS sync on registry change failed: ${err}`, verbose)
-      })
-    },
-    { dir: registryDir, verbose },
-  )
-  const gcInterval = setInterval(() => {
-    gcStaleEntries(registryDir, verbose).catch(() => {})
-    removeStaleRpxHosts({ verbose }).catch(() => {})
-  }, gcIntervalMs)
-  gcInterval.unref?.()
-
-  // :80 — ACME http-01 challenges + HTTP→HTTPS redirect (kicks off on-demand).
-  let httpServer: ReturnType<typeof Bun.serve> | null = null
-  if (httpPort > 0) {
-    httpServer = Bun.serve({
-      port: httpPort,
-      hostname,
-      fetch(req: Request) {
-        return handleHttpRedirect(req, onDemand, opts.acmeChallengeWebroot, host =>
-          daemonReactiveIssuanceAllowed(host, routeHosts, name => !!onDemand?.hasServerName(name)))
-      },
-      error() {
-        return new Response('Bad Request', { status: 400 })
-      },
-    })
-  }
-
-  // Crash-loop guard: a worker that dies on startup (bad cert, port held
-  // exclusively, OOM) must not be respawned in a tight fork loop. Count restarts
-  // in a rolling window, back off exponentially, and give up past a threshold.
-  const MAX_RESTARTS = 10
-  const RESTART_WINDOW_MS = 60_000
-  const MAX_BACKOFF_MS = 30_000
-  let restartCount = 0
-  let restartWindowStart = Date.now()
-
-  // Spawn (and keep alive) the workers.
-  function spawnWorker(): void {
-    if (stopped)
-      return
-    const env: Record<string, string> = {
-      ...process.env as Record<string, string>,
-      RPX_DAEMON_WORKER: '1',
-      RPX_WORKERS: '1', // the child must not recurse into coordinator mode
-      RPX_WORKER_RPXDIR: rpxDir,
-      RPX_WORKER_REGISTRYDIR: registryDir,
-      RPX_WORKER_HTTPSPORT: String(httpsPort),
-      RPX_WORKER_HOSTNAME: hostname,
-      RPX_WORKER_VERBOSE: verbose ? '1' : '0',
+      procs.push(proc)
     }
-    const proc = Bun.spawn(workerSpawnCommand(), {
-      env,
-      stdout: 'inherit',
-      stderr: 'inherit',
-      stdin: 'ignore',
-      onExit(exited, code) {
-        if (stopped)
-          return
-        // Prune the dead handle so `procs` only ever holds live workers.
-        const idx = procs.indexOf(exited)
-        if (idx !== -1)
-          procs.splice(idx, 1)
+    for (let i = 0; i < workers; i++)
+      spawnWorker()
 
-        const now = Date.now()
-        if (now - restartWindowStart > RESTART_WINDOW_MS) {
-          restartWindowStart = now
-          restartCount = 0
-        }
-        restartCount++
-        if (restartCount > MAX_RESTARTS) {
-          log.error(`rpx: worker keeps exiting (code ${code}); giving up after ${MAX_RESTARTS} restarts in ${Math.round(RESTART_WINDOW_MS / 1000)}s`)
-          return
-        }
-        const backoff = Math.min(MAX_BACKOFF_MS, 100 * 2 ** Math.min(restartCount, 8))
-        debugLog('daemon', `worker exited (code ${code}); respawning in ${backoff}ms (restart ${restartCount}/${MAX_RESTARTS})`, verbose)
-        const t = setTimeout(spawnWorker, backoff)
-        t.unref?.()
-      },
-    })
-    procs.push(proc)
-  }
-  for (let i = 0; i < workers; i++)
-    spawnWorker()
+    if (verbose) {
+      log.success(`rpx coordinator listening on https://${hostname}:${httpsPort} via ${workers} worker(s)${httpServer ? ` (http→https on :${httpPort})` : ''}`)
+      log.info(`pid file: ${pidPath}`)
+    }
 
-  if (verbose) {
-    log.success(`rpx coordinator listening on https://${hostname}:${httpsPort} via ${workers} worker(s)${httpServer ? ` (http→https on :${httpPort})` : ''}`)
-    log.info(`pid file: ${pidPath}`)
-  }
+    let resolveDone!: () => void
+    const done = new Promise<void>((r) => { resolveDone = r })
+    const onSignal = (sig: NodeJS.Signals): void => {
+      debugLog('daemon', `coordinator received ${sig}, shutting down`, verbose)
+      stop().catch(() => {})
+    }
 
-  let resolveDone!: () => void
-  const done = new Promise<void>((r) => { resolveDone = r })
-  async function stop(): Promise<void> {
-    if (stopped)
+    async function stop(): Promise<void> {
+      if (stopped)
+        return done
+      stopped = true
+      detachSignal('SIGINT', onSignal)
+      detachSignal('SIGTERM', onSignal)
+      for (const t of respawnTimers)
+        clearTimeout(t)
+      respawnTimers.clear()
+      if (gcInterval)
+        clearInterval(gcInterval)
+      watcher?.close()
+      httpServer?.stop(false)
+      signalWorkers('SIGTERM')
+      await Promise.race([
+        Promise.all(procs.map(p => p.exited)),
+        new Promise(resolve => setTimeout(resolve, 3000)),
+      ])
+      signalWorkers('SIGKILL')
+      await tearDownDevelopmentDns({ rpxDir, verbose }).catch((err) => {
+        debugLog('daemon', `DNS teardown failed: ${err}`, verbose)
+      })
+      await releaseDaemonLock(rpxDir, process.pid)
+      await fsp.unlink(clusterSniPath(rpxDir)).catch(() => {})
+      if (verbose)
+        log.info('rpx coordinator stopped')
+      resolveDone()
       return done
-    stopped = true
-    clearInterval(gcInterval)
-    watcher.close()
-    httpServer?.stop(false)
-    signalWorkers('SIGTERM')
-    await Promise.race([
-      Promise.all(procs.map(p => p.exited)),
-      new Promise(resolve => setTimeout(resolve, 3000)),
-    ])
-    signalWorkers('SIGKILL')
-    await tearDownDevelopmentDns({ rpxDir, verbose }).catch((err) => {
-      debugLog('daemon', `DNS teardown failed: ${err}`, verbose)
-    })
-    await releaseDaemonLock(rpxDir)
-    await fsp.unlink(clusterSniPath(rpxDir)).catch(() => {})
-    if (verbose)
-      log.info('rpx coordinator stopped')
-    resolveDone()
-    return done
-  }
-  const onSignal = (sig: NodeJS.Signals): void => {
-    debugLog('daemon', `coordinator received ${sig}, shutting down`, verbose)
-    stop().catch(() => {})
-  }
-  process.once('SIGINT', onSignal)
-  process.once('SIGTERM', onSignal)
+    }
+    process.once('SIGINT', onSignal)
+    process.once('SIGTERM', onSignal)
 
-  return {
-    stop,
-    done,
-    httpsPort,
-    httpPort,
-    pidPath,
-    ensureCert: (host: string) => (onDemand ? onDemand.ensureCert(host) : Promise.resolve(false)),
-    listSites: () => [],
+    return {
+      stop,
+      done,
+      httpsPort,
+      httpPort,
+      pidPath,
+      ensureCert: (host: string) => (onDemand ? onDemand.ensureCert(host) : Promise.resolve(false)),
+      listSites: () => [],
+    }
+  }
+  catch (err) {
+    for (const t of respawnTimers)
+      clearTimeout(t)
+    respawnTimers.clear()
+    if (gcInterval)
+      clearInterval(gcInterval)
+    watcher?.close()
+    httpServer?.stop(true)
+    for (const p of procs) {
+      try { p.kill('SIGKILL') }
+      catch { /* ignore */ }
+    }
+    await releaseDaemonLock(rpxDir, process.pid).catch(() => {})
+    await fsp.unlink(clusterSniPath(rpxDir)).catch(() => {})
+    throw err
   }
 }
 
@@ -1599,6 +1827,30 @@ export interface StopDaemonResult {
 }
 
 /**
+ * Verify that `pid` appears to be an rpx/bun/node daemon process before sending
+ * a signal (especially via `sudo kill`), mitigating PID-reuse hazards where a
+ * stale `daemon.pid` points at an unrelated system process.
+ */
+function looksLikeRpxProcess(pid: number): boolean {
+  if (process.platform === 'win32')
+    return true
+  try {
+    const cmdline = execFileSync('ps', ['-o', 'args=', '-p', String(pid)], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000,
+    }).trim()
+    if (!cmdline)
+      return false
+    return /\b(?:rpx|bun|node)\b/i.test(cmdline) || cmdline.includes('daemon')
+  }
+  catch {
+    // If `ps` is unavailable, don't break stopping — fall back to allowing it.
+    return true
+  }
+}
+
+/**
  * Stop a running daemon by reading its pid and sending SIGTERM. Polls until
  * the process is gone (or escalates to SIGKILL if `forceAfterTimeout`). The
  * pid file is removed by the daemon's own SIGTERM handler — we clean up only
@@ -1614,8 +1866,14 @@ export async function stopDaemon(opts: StopDaemonOptions = {}): Promise<StopDaem
   const pid = await readDaemonPid(rpxDir)
   if (pid === null || !isPidAlive(pid)) {
     if (pid !== null)
-      await releaseDaemonLock(rpxDir)
+      await releaseDaemonLock(rpxDir, pid)
     await reconcileStaleDevelopmentDns({ rpxDir, verbose }).catch(() => {})
+    return { stopped: false, pid, forced: false }
+  }
+
+  if (!looksLikeRpxProcess(pid)) {
+    debugLog('daemon', `refusing to signal pid=${pid}: process command line does not look like rpx; cleaning stale pid file`, verbose)
+    await releaseDaemonLock(rpxDir, pid)
     return { stopped: false, pid, forced: false }
   }
 
@@ -1625,14 +1883,14 @@ export async function stopDaemon(opts: StopDaemonOptions = {}): Promise<StopDaem
   catch (err) {
     const code = (err as NodeJS.ErrnoException).code
     if (code === 'ESRCH') {
-      await releaseDaemonLock(rpxDir)
+      await releaseDaemonLock(rpxDir, pid)
       return { stopped: false, pid, forced: false }
     }
     // The shared daemon re-execs through sudo to bind :443, so stopping it
     // from an unprivileged session needs sudo too (SUDO_PASSWORD or cached
     // credentials) rather than dying on EPERM.
     if (code === 'EPERM')
-      execSudoSync(`kill -TERM ${pid}`)
+      execSudoFileSync('kill', ['-TERM', String(pid)])
     else
       throw err
   }
@@ -1656,12 +1914,12 @@ export async function stopDaemon(opts: StopDaemonOptions = {}): Promise<StopDaem
   catch (err) {
     const code = (err as NodeJS.ErrnoException).code
     if (code === 'EPERM')
-      execSudoSync(`kill -KILL ${pid}`)
+      execSudoFileSync('kill', ['-KILL', String(pid)])
     else if (code !== 'ESRCH')
       throw err
   }
   // SIGKILL bypasses the cleanup handler, so remove the pid file ourselves.
-  await releaseDaemonLock(rpxDir)
+  await releaseDaemonLock(rpxDir, pid)
   await tearDownDevelopmentDns({ rpxDir, verbose }).catch((err) => {
     debugLog('daemon', `DNS teardown after SIGKILL: ${err}`, verbose)
   })
