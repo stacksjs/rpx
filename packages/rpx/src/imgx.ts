@@ -23,8 +23,13 @@
 import type { ImgxOptions } from './types'
 import { debugLog } from './utils'
 
-/** Query params that trigger a transform (as opposed to only modifying one). */
-const TRIGGER_PARAMS = /[?&](?:w|h|width|height|q|fm|format|auto|blur|sharp|greyscale|grayscale|bri|sat|hue|tint|rot|flip|flop|lossless)=/
+/** Query params that trigger a transform (including bare booleans like `?flip` or `?grayscale`). */
+const TRIGGER_PARAMS = /[?&](?:w|h|width|height|q|fm|format|auto|blur|sharp|greyscale|grayscale|bri|sat|hue|tint|rot|flip|flop|lossless)(?:=|&|$)/
+
+/** Hard ceiling on decoded pixel count (64 MP ≈ 256 MiB RGBA) to block decompression bombs. */
+const MAX_INPUT_PIXELS = 64_000_000
+/** Cap Gaussian blur sigma so a crafted `?blur=2000` cannot stall the JS event loop. */
+const MAX_BLUR_SIGMA = 50
 
 /** Response content types the ts-images codecs can decode. */
 const DECODABLE_TYPES = new Set([
@@ -299,6 +304,8 @@ export function parseImgxParams(search: string): ImgxTransform | undefined {
   const compressQuality = auto.has('compress') && quality === undefined ? 75 : undefined
 
   const rawBlur = parseNumber(params.get('blur'))
+  const rawRotate = parseNumber(params.get('rot'))
+  const normalizedRotate = rawRotate !== undefined ? (((rawRotate % 360) + 360) % 360 || undefined) : undefined
 
   const transform: ImgxTransform = {
     width: parseDimension(params.get('w') ?? params.get('width')),
@@ -311,8 +318,8 @@ export function parseImgxParams(search: string): ImgxTransform | undefined {
     format,
     autoFormat,
     lossless: params.has('lossless') ? parseBool(params.get('lossless')) : undefined,
-    // imgix blur is 0–2000; ts-images takes a gaussian sigma. Same remap meema uses.
-    blur: rawBlur && rawBlur > 0 ? Math.min(2000, rawBlur) * 0.22 : undefined,
+    // imgix blur is 0–2000; cap sigma to avoid blocking the single-threaded event loop.
+    blur: rawBlur && rawBlur > 0 ? Math.min(MAX_BLUR_SIGMA, Math.min(2000, rawBlur) * 0.22) : undefined,
     sharpen: parseBool(params.get('sharp')),
     grayscale: parseBool(params.get('greyscale')) || parseBool(params.get('grayscale')),
     // imgix bri/sat are −100..100 offsets; ts-images modulate takes multipliers.
@@ -320,7 +327,7 @@ export function parseImgxParams(search: string): ImgxTransform | undefined {
     saturation: mapOffsetToMultiplier(parseNumber(params.get('sat'))),
     hue: parseNumber(params.get('hue')),
     tint: parseColor(params.get('tint')),
-    rotate: parseNumber(params.get('rot')),
+    rotate: normalizedRotate,
     flip: parseBool(params.get('flip')),
     flop: parseBool(params.get('flop')),
     background: parseColor(params.get('bg')),
@@ -406,12 +413,16 @@ async function bufferBody(res: Response, cap: number): Promise<{ bytes: Uint8Arr
     chunks.push(value)
     total += value.byteLength
     if (total > cap) {
+      let idx = 0
       const replay = new ReadableStream<Uint8Array>({
-        async start(controller) {
-          for (const chunk of chunks)
-            controller.enqueue(chunk)
-        },
         async pull(controller) {
+          if (idx < chunks.length) {
+            const c = chunks[idx]!
+            chunks[idx] = undefined as unknown as Uint8Array
+            idx++
+            controller.enqueue(c)
+            return
+          }
           const { done: d, value: v } = await reader.read()
           if (d)
             controller.close()
@@ -419,6 +430,7 @@ async function bufferBody(res: Response, cap: number): Promise<{ bytes: Uint8Arr
             controller.enqueue(v)
         },
         cancel(reason) {
+          chunks.length = 0
           return reader.cancel(reason)
         },
       })
@@ -442,6 +454,8 @@ function planResize(
   t: ImgxTransform,
   opts: ResolvedImgxOptions,
 ): { width: number, height: number, fit: 'fill' | 'cover' | 'contain' } | undefined {
+  if (!(srcW > 0) || !(srcH > 0))
+    return undefined
   let w = t.width
   let h = t.height
   if (w === undefined && h === undefined)
@@ -512,14 +526,35 @@ const FORMAT_CONTENT_TYPES: Record<OutputFormat, string> = {
  * needs a system `avifenc` to produce real AV1, so rpx doesn't auto-pick it);
  * otherwise keep the source format.
  */
+function acceptsWebp(accept: string | null): boolean {
+  if (!accept)
+    return false
+  for (const part of accept.split(',')) {
+    const [rawType, ...params] = part.trim().split(';')
+    if (rawType.trim().toLowerCase() !== 'image/webp')
+      continue
+    let q = 1
+    for (const param of params) {
+      const match = /^\s*q\s*=\s*([\d.]+)\s*$/i.exec(param)
+      if (match)
+        q = Number.parseFloat(match[1])
+    }
+    return Number.isFinite(q) && q > 0
+  }
+  return false
+}
+
 function resolveOutputFormat(t: ImgxTransform, sourceFormat: string, accept: string | null): OutputFormat {
   if (t.format)
     return t.format
-  if (t.autoFormat && accept && accept.includes('image/webp'))
+  if (t.autoFormat && acceptsWebp(accept))
     return 'webp'
   const normalized = sourceFormat === 'jpg' ? 'jpeg' : sourceFormat
   return OUTPUT_FORMATS.has(normalized) ? normalized as OutputFormat : 'png'
 }
+
+/** In-flight single-flight transform deduplication keyed by cacheKey. */
+const inFlightTransforms = new Map<string, Promise<{ bytes: Uint8Array, contentType: string }>>()
 
 /** Serialize the parts of a transform that affect output bytes into a cache key. */
 function transformKey(t: ImgxTransform, outputFormat: OutputFormat, quality: number): string {
@@ -547,7 +582,7 @@ export async function applyImgxTransform(
   res: Response,
   verbose?: boolean,
 ): Promise<Response> {
-  if (!imgx || req.method !== 'GET' || res.status !== 200 || res.headers.has('content-range'))
+  if (!imgx || req.method !== 'GET' || res.status !== 200 || res.headers.has('content-range') || res.headers.has('content-encoding'))
     return res
 
   const transform = parseImgxParams(search)
@@ -558,9 +593,12 @@ export async function applyImgxTransform(
   if (contentType ? !DECODABLE_TYPES.has(contentType) : !extensionType(pathname))
     return res
 
-  const declaredLength = Number(res.headers.get('content-length'))
-  if (Number.isFinite(declaredLength) && declaredLength > imgx.maxInputBytes)
-    return res
+  const rawCl = res.headers.get('content-length')
+  if (rawCl !== null) {
+    const declaredLength = Number(rawCl)
+    if (Number.isFinite(declaredLength) && declaredLength > imgx.maxInputBytes)
+      return res
+  }
 
   let bytes: Uint8Array
   try {
@@ -583,8 +621,12 @@ export async function applyImgxTransform(
     return passthrough()
 
   try {
-    const sourceFormat = await mod.getMetadata(bytes).then(meta => meta.format)
-      .catch(() => contentType ? contentType.slice('image/'.length) : '')
+    const meta = await mod.getMetadata(bytes).catch(() => null)
+    if (meta && meta.width > 0 && meta.height > 0 && meta.width * meta.height > MAX_INPUT_PIXELS) {
+      debugLog('imgx', `skipping ${pathname}: ${meta.width}x${meta.height} exceeds max input pixels`, verbose)
+      return passthrough()
+    }
+    const sourceFormat = meta?.format ?? (contentType ? contentType.slice('image/'.length) : '')
     if (!sourceFormat)
       return passthrough()
 
@@ -598,50 +640,62 @@ export async function applyImgxTransform(
       return buildResponse(res, cached.bytes, cached.contentType, transform, 'hit')
     }
 
-    let img = await mod.decode(bytes)
+    let pending = inFlightTransforms.get(cacheKey)
+    if (!pending) {
+      pending = (async () => {
+        let img = await mod.decode(bytes)
+        if (img.width * img.height > MAX_INPUT_PIXELS)
+          throw new Error(`decoded image ${img.width}x${img.height} exceeds max input pixels`)
 
-    if (transform.rotate)
-      img = mod.rotate(img, transform.rotate, transform.background ? { background: transform.background } : {})
-    if (transform.flip)
-      img = mod.flip(img)
-    if (transform.flop)
-      img = mod.flop(img)
+        if (transform.rotate)
+          img = mod.rotate(img, transform.rotate, transform.background ? { background: transform.background } : {})
+        if (transform.flip)
+          img = mod.flip(img)
+        if (transform.flop)
+          img = mod.flop(img)
 
-    const plan = planResize(img.width, img.height, transform, imgx)
-    if (plan && (plan.width !== img.width || plan.height !== img.height || plan.fit !== 'fill')) {
-      img = mod.resize(img, {
-        width: plan.width,
-        height: plan.height,
-        fit: plan.fit,
-        position: transform.position,
-        background: transform.background ?? { r: 255, g: 255, b: 255 },
+        const plan = planResize(img.width, img.height, transform, imgx)
+        if (plan && (plan.width !== img.width || plan.height !== img.height || plan.fit !== 'fill')) {
+          img = mod.resize(img, {
+            width: plan.width,
+            height: plan.height,
+            fit: plan.fit,
+            position: transform.position,
+            background: transform.background ?? { r: 255, g: 255, b: 255 },
+          })
+        }
+
+        if (transform.blur)
+          img = mod.blur(img, transform.blur)
+        if (transform.sharpen)
+          img = mod.sharpen(img)
+        if (transform.grayscale)
+          img = mod.grayscale(img)
+        if (transform.brightness !== undefined || transform.saturation !== undefined || transform.hue !== undefined) {
+          img = mod.modulate(img, {
+            brightness: transform.brightness,
+            saturation: transform.saturation,
+            hue: transform.hue,
+          })
+        }
+        if (transform.tint)
+          img = mod.tint(img, transform.tint)
+
+        const encoded = await mod.encode(img, outputFormat, {
+          quality,
+          ...(transform.lossless === undefined ? {} : { lossless: transform.lossless }),
+        })
+        const outBytes = encoded instanceof Uint8Array ? encoded : new Uint8Array(encoded)
+        const outContentType = FORMAT_CONTENT_TYPES[outputFormat]
+        imgx.cache?.set(cacheKey, { bytes: outBytes, contentType: outContentType })
+        return { bytes: outBytes, contentType: outContentType }
+      })().finally(() => {
+        inFlightTransforms.delete(cacheKey)
       })
+      inFlightTransforms.set(cacheKey, pending)
     }
 
-    if (transform.blur)
-      img = mod.blur(img, transform.blur)
-    if (transform.sharpen)
-      img = mod.sharpen(img)
-    if (transform.grayscale)
-      img = mod.grayscale(img)
-    if (transform.brightness !== undefined || transform.saturation !== undefined || transform.hue !== undefined) {
-      img = mod.modulate(img, {
-        brightness: transform.brightness,
-        saturation: transform.saturation,
-        hue: transform.hue,
-      })
-    }
-    if (transform.tint)
-      img = mod.tint(img, transform.tint)
-
-    const encoded = await mod.encode(img, outputFormat, {
-      quality,
-      ...(transform.lossless === undefined ? {} : { lossless: transform.lossless }),
-    })
-    const outBytes = encoded instanceof Uint8Array ? encoded : new Uint8Array(encoded)
-    const outContentType = FORMAT_CONTENT_TYPES[outputFormat]
-
-    imgx.cache?.set(cacheKey, { bytes: outBytes, contentType: outContentType })
+    const { bytes: outBytes, contentType: outContentType } = await pending
     debugLog('imgx', `transformed ${pathname} (${bytes.byteLength}B ${sourceFormat} → ${outBytes.byteLength}B ${outputFormat})`, verbose)
     return buildResponse(res, outBytes, outContentType, transform, 'miss')
   }
@@ -655,15 +709,27 @@ export async function applyImgxTransform(
  * apply and dropping the ones invalidated by re-encoding. */
 function buildResponse(upstream: Response, bytes: Uint8Array, contentType: string, t: ImgxTransform, cache: 'hit' | 'miss'): Response {
   const headers = new Headers(upstream.headers)
-  // The entity changed: upstream validators and framing no longer describe it.
+  // The entity changed: upstream validators, digests, and framing no longer describe it.
   headers.delete('content-encoding')
   headers.delete('transfer-encoding')
   headers.delete('etag')
   headers.delete('last-modified')
+  headers.delete('content-md5')
+  headers.delete('content-digest')
+  headers.delete('accept-ranges')
   headers.set('content-type', contentType)
   headers.set('content-length', String(bytes.byteLength))
   headers.set('x-rpx-imgx', cache)
-  if (t.autoFormat && !t.format)
-    headers.set('vary', headers.has('vary') ? `${headers.get('vary')}, accept` : 'accept')
+  if (t.autoFormat && !t.format) {
+    const existingVary = headers.get('vary')
+    if (!existingVary) {
+      headers.set('vary', 'accept')
+    }
+    else {
+      const tokens = existingVary.split(',').map(v => v.trim().toLowerCase())
+      if (!tokens.includes('*') && !tokens.includes('accept'))
+        headers.set('vary', `${existingVary}, accept`)
+    }
+  }
   return new Response(bytes, { status: 200, headers })
 }
