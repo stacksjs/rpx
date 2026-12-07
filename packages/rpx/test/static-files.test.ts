@@ -1,10 +1,14 @@
 import { describe, expect, it } from 'bun:test'
+import * as fsp from 'node:fs/promises'
+import * as os from 'node:os'
+import * as path from 'node:path'
 import {
   cleanUrl,
   contentTypeFor,
   resolveStaticFile,
   resolveStaticRoute,
   safeRelativePath,
+  serveStaticFile,
 } from '../src/static-files'
 
 const ROOT = '/srv/site'
@@ -174,5 +178,97 @@ describe('cleanUrl', () => {
 
   it('appends the query string last, after the prefix', () => {
     expect(cleanUrl('/x.html', { mountPath: '/docs', search: '?a=1&b=2' })).toBe('/docs/x?a=1&b=2')
+  })
+
+  it('collapses leading slashes to prevent protocol-relative open redirects', () => {
+    expect(cleanUrl('//evil.com/page.html')).toBe('/evil.com/page')
+    expect(resolveStaticFile('//evil.com/page.html', resolveStaticRoute(ROOT, true))?.redirectTo).toBe('/evil.com/page')
+  })
+})
+
+describe('serveStaticFile security and HTTP compliance', () => {
+  async function withSiteDir(fn: (dir: string) => Promise<void>): Promise<void> {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'rpx-static-test-'))
+    try {
+      await fn(dir)
+    }
+    finally {
+      await fsp.rm(dir, { recursive: true, force: true }).catch(() => {})
+    }
+  }
+
+  it('refuses symlinks pointing outside the static root with 403', async () => {
+    await withSiteDir(async (dir) => {
+      const outside = path.join(os.tmpdir(), `rpx-outside-${Date.now()}.txt`)
+      await fsp.writeFile(outside, 'top secret')
+      try {
+        await fsp.symlink(outside, path.join(dir, 'leak.txt'))
+        const res = await serveStaticFile('/leak.txt', resolveStaticRoute(dir, false))
+        expect(res.status).toBe(403)
+      }
+      finally {
+        await fsp.rm(outside, { force: true }).catch(() => {})
+      }
+    })
+  })
+
+  it('enforces GET/HEAD (405 for POST), sets Content-Length/ETag/Accept-Ranges, supports 304 and 206 Range', async () => {
+    await withSiteDir(async (dir) => {
+      await fsp.writeFile(path.join(dir, 'data.txt'), '0123456789abcdef')
+      const route = resolveStaticRoute(dir, false)
+
+      const postRes = await serveStaticFile('/data.txt', route, { req: new Request('https://s.test/data.txt', { method: 'POST' }) })
+      expect(postRes.status).toBe(405)
+      expect(postRes.headers.get('allow')).toBe('GET, HEAD')
+
+      const getRes = await serveStaticFile('/data.txt', route, { req: new Request('https://s.test/data.txt') })
+      expect(getRes.status).toBe(200)
+      expect(getRes.headers.get('content-length')).toBe('16')
+      expect(getRes.headers.get('accept-ranges')).toBe('bytes')
+      const etag = getRes.headers.get('etag')
+      expect(etag).toBeTruthy()
+      expect(await getRes.text()).toBe('0123456789abcdef')
+
+      const headRes = await serveStaticFile('/data.txt', route, { req: new Request('https://s.test/data.txt', { method: 'HEAD' }) })
+      expect(headRes.status).toBe(200)
+      expect(headRes.headers.get('content-length')).toBe('16')
+      expect(await headRes.text()).toBe('')
+
+      const notMod = await serveStaticFile('/data.txt', route, {
+        req: new Request('https://s.test/data.txt', { headers: { 'if-none-match': etag! } }),
+      })
+      expect(notMod.status).toBe(304)
+
+      const rangeRes = await serveStaticFile('/data.txt', route, {
+        req: new Request('https://s.test/data.txt', { headers: { range: 'bytes=4-7' } }),
+      })
+      expect(rangeRes.status).toBe(206)
+      expect(rangeRes.headers.get('content-range')).toBe('bytes 4-7/16')
+      expect(rangeRes.headers.get('content-length')).toBe('4')
+      expect(await rangeRes.text()).toBe('4567')
+
+      const badRange = await serveStaticFile('/data.txt', route, {
+        req: new Request('https://s.test/data.txt', { headers: { range: 'bytes=100-200' } }),
+      })
+      expect(badRange.status).toBe(416)
+      expect(badRange.headers.get('content-range')).toBe('bytes */16')
+    })
+  })
+
+  it('serves extensionless files and dot-named directories', async () => {
+    await withSiteDir(async (dir) => {
+      await fsp.writeFile(path.join(dir, 'LICENSE'), 'MIT License')
+      await fsp.mkdir(path.join(dir, 'v1.0'), { recursive: true })
+      await fsp.writeFile(path.join(dir, 'v1.0', 'index.html'), '<h1>v1.0</h1>')
+      const route = resolveStaticRoute(dir, false)
+
+      const lic = await serveStaticFile('/LICENSE', route)
+      expect(lic.status).toBe(200)
+      expect(await lic.text()).toBe('MIT License')
+
+      const v1 = await serveStaticFile('/v1.0', route)
+      expect(v1.status).toBe(200)
+      expect(await v1.text()).toBe('<h1>v1.0</h1>')
+    })
   })
 })

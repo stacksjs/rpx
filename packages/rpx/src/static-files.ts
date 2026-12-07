@@ -7,6 +7,7 @@
  * wrapper (`serveStaticFile`) that does the actual I/O.
  */
 import type { PathRewriteStyle, StaticRouteConfig } from './types'
+import * as fsp from 'node:fs/promises'
 import * as path from 'node:path'
 
 /** Normalized static-route config (shorthand string already expanded). */
@@ -126,6 +127,8 @@ export interface StaticRequestContext {
   mountPath?: string
   /** Query string including `?`, preserved across a redirect. */
   search?: string
+  /** Original incoming request (for method validation, conditional 304, and Range requests). */
+  req?: Request
 }
 
 /**
@@ -141,7 +144,8 @@ export interface StaticRequestContext {
  * still resolve under the mount.
  */
 export function cleanUrl(pathname: string, context: StaticRequestContext = {}): string {
-  const clean = pathname.replace(/\/index\.html$/i, '/').replace(/\.html$/i, '') || '/'
+  const normalized = pathname.replace(/^\/+/, '/')
+  const clean = normalized.replace(/\/index\.html$/i, '/').replace(/\.html$/i, '') || '/'
   const base = (context.mountPath ?? '/').replace(/\/+$/, '')
   return `${base}${clean}${context.search ?? ''}`
 }
@@ -169,11 +173,12 @@ export function resolveStaticFile(
   if (rel === null)
     return null
 
-  const ext = path.posix.extname(rel)
+  const ext = path.posix.extname(rel).toLowerCase()
 
-  // `cleanUrls`: redirect explicit `.html` requests to the clean URL.
+  // `cleanUrls`: redirect explicit `.html` requests to the clean URL (built from
+  // the normalized relative path so `//evil.com/x.html` can never open-redirect).
   if (route.cleanUrls && ext === '.html')
-    return { filePath: path.join(route.dir, rel), redirectTo: cleanUrl(pathname, context) }
+    return { filePath: path.join(route.dir, rel), redirectTo: cleanUrl(`/${rel}`, context) }
 
   // Directory or root request → index.html.
   if (rel === '' || pathname.endsWith('/'))
@@ -189,16 +194,172 @@ export function resolveStaticFile(
   return { filePath: path.join(route.dir, rel, 'index.html') }
 }
 
+const realRootCache = new WeakMap<ResolvedStaticRoute, Promise<string>>()
+
+function getRealRoot(route: ResolvedStaticRoute): Promise<string> {
+  let cached = realRootCache.get(route)
+  if (!cached) {
+    cached = fsp.realpath(route.dir)
+    realRootCache.set(route, cached)
+  }
+  return cached
+}
+
+interface VerifiedFile {
+  realPath: string
+  size: number
+  mtimeMs: number
+}
+
+async function resolveSafeRegularFile(
+  candidatePath: string,
+  realRoot: string,
+): Promise<{ status: 'ok', file: VerifiedFile } | { status: 'forbidden' } | { status: 'missing' }> {
+  let realPath: string
+  try {
+    realPath = await fsp.realpath(candidatePath)
+  }
+  catch {
+    return { status: 'missing' }
+  }
+  if (realPath !== realRoot && !realPath.startsWith(`${realRoot}${path.sep}`))
+    return { status: 'forbidden' }
+  try {
+    const stat = await fsp.stat(realPath)
+    if (stat.isFile())
+      return { status: 'ok', file: { realPath, size: stat.size, mtimeMs: stat.mtimeMs } }
+    return { status: 'missing' }
+  }
+  catch {
+    return { status: 'missing' }
+  }
+}
+
+function parseSingleByteRange(rangeHeader: string, size: number): { start: number, end: number } | 'unsatisfiable' | null {
+  if (!rangeHeader.startsWith('bytes='))
+    return null
+  const spec = rangeHeader.slice(6).trim()
+  // Only handle a single byte range; multi-range requests fall back to full 200.
+  if (spec.includes(','))
+    return null
+  const dash = spec.indexOf('-')
+  if (dash === -1)
+    return null
+  const startStr = spec.slice(0, dash).trim()
+  const endStr = spec.slice(dash + 1).trim()
+  if (size === 0)
+    return 'unsatisfiable'
+
+  let start: number
+  let end: number
+  if (startStr === '') {
+    const suffix = Number(endStr)
+    if (!/^\d+$/.test(endStr) || suffix <= 0)
+      return 'unsatisfiable'
+    start = Math.max(0, size - suffix)
+    end = size - 1
+  }
+  else {
+    if (!/^\d+$/.test(startStr))
+      return 'unsatisfiable'
+    start = Number(startStr)
+    if (endStr === '') {
+      end = size - 1
+    }
+    else {
+      if (!/^\d+$/.test(endStr))
+        return 'unsatisfiable'
+      end = Math.min(Number(endStr), size - 1)
+    }
+  }
+  if (start > end || start >= size)
+    return 'unsatisfiable'
+  return { start, end }
+}
+
+function buildStaticFileResponse(
+  fileInfo: VerifiedFile,
+  cacheControl: string,
+  req?: Request,
+): Response {
+  const etag = `W/"${fileInfo.size.toString(16)}-${Math.floor(fileInfo.mtimeMs).toString(16)}"`
+  const lastModified = new Date(fileInfo.mtimeMs).toUTCString()
+  const baseHeaders: Record<string, string> = {
+    'Content-Type': contentTypeFor(fileInfo.realPath),
+    'Cache-Control': cacheControl,
+    'Content-Length': String(fileInfo.size),
+    'ETag': etag,
+    'Last-Modified': lastModified,
+    'Accept-Ranges': 'bytes',
+  }
+
+  const isHead = req?.method === 'HEAD'
+
+  if (req) {
+    const inm = req.headers.get('if-none-match')
+    if (inm) {
+      const tags = inm.split(',').map(t => t.trim())
+      if (tags.includes('*') || tags.includes(etag) || tags.includes(etag.slice(2)))
+        return new Response(null, { status: 304, headers: { 'ETag': etag, 'Last-Modified': lastModified, 'Cache-Control': cacheControl } })
+    }
+    else {
+      const ims = req.headers.get('if-modified-since')
+      if (ims) {
+        const imsTime = Date.parse(ims)
+        if (Number.isFinite(imsTime) && Math.floor(fileInfo.mtimeMs / 1000) * 1000 <= imsTime)
+          return new Response(null, { status: 304, headers: { 'ETag': etag, 'Last-Modified': lastModified, 'Cache-Control': cacheControl } })
+      }
+    }
+
+    const rangeHeader = req.headers.get('range')
+    if (rangeHeader) {
+      const parsed = parseSingleByteRange(rangeHeader, fileInfo.size)
+      if (parsed === 'unsatisfiable') {
+        return new Response('Range Not Satisfiable', {
+          status: 416,
+          headers: { 'Content-Range': `bytes */${fileInfo.size}` },
+        })
+      }
+      if (parsed) {
+        const sliceLen = parsed.end - parsed.start + 1
+        const headers: Record<string, string> = {
+          ...baseHeaders,
+          'Content-Length': String(sliceLen),
+          'Content-Range': `bytes ${parsed.start}-${parsed.end}/${fileInfo.size}`,
+        }
+        return new Response(isHead ? null : Bun.file(fileInfo.realPath).slice(parsed.start, parsed.end + 1), {
+          status: 206,
+          headers,
+        })
+      }
+    }
+  }
+
+  return new Response(isHead ? null : Bun.file(fileInfo.realPath), {
+    status: 200,
+    headers: baseHeaders,
+  })
+}
+
 /**
  * Serve a static file for the matched route. Returns a 301 for clean-URL
- * redirects, the file with the right `Content-Type`/`Cache-Control` when it
- * exists, the SPA `index.html` fallback when configured, or 404.
+ * redirects, 405 for non-GET/HEAD methods, 403 on path/symlink escape,
+ * conditional 304, partial 206, 200 with Content-Length/ETag/Last-Modified,
+ * SPA fallback when configured, or 404.
  */
 export async function serveStaticFile(
   pathname: string,
   route: ResolvedStaticRoute,
   context: StaticRequestContext = {},
 ): Promise<Response> {
+  const req = context.req
+  if (req && req.method !== 'GET' && req.method !== 'HEAD') {
+    return new Response('Method Not Allowed', {
+      status: 405,
+      headers: { Allow: 'GET, HEAD' },
+    })
+  }
+
   const resolution = resolveStaticFile(pathname, route, context)
   if (!resolution)
     return new Response('Forbidden', { status: 403 })
@@ -206,34 +367,47 @@ export async function serveStaticFile(
   if (resolution.redirectTo)
     return new Response(null, { status: 301, headers: { Location: resolution.redirectTo } })
 
+  let realRoot: string
+  try {
+    realRoot = await getRealRoot(route)
+  }
+  catch {
+    return new Response('Not Found', { status: 404 })
+  }
+
   const cacheControl = route.maxAge > 0
     ? `public, max-age=${route.maxAge}`
     : 'no-cache'
 
-  const file = Bun.file(resolution.filePath)
-  if (await file.exists()) {
-    return new Response(file, {
-      status: 200,
-      headers: {
-        'Content-Type': contentTypeFor(resolution.filePath),
-        'Cache-Control': cacheControl,
-      },
-    })
+  // Try the primary resolved candidate first, then fallback to:
+  //  - `<candidate>/index.html` (handles dot-named directories like `/v1.0`),
+  //  - exact extensionless file `<dir>/<rel>` (e.g. `/.well-known/apple-app-site-association`, `/LICENSE`).
+  const candidates = [resolution.filePath]
+  const rel = safeRelativePath(pathname)
+  if (rel && !pathname.endsWith('/')) {
+    const directPath = path.join(route.dir, rel)
+    if (directPath !== resolution.filePath)
+      candidates.push(directPath)
+    const dirIndexPath = path.join(directPath, 'index.html')
+    if (dirIndexPath !== resolution.filePath)
+      candidates.push(dirIndexPath)
+  }
+
+  for (const candidate of candidates) {
+    const checked = await resolveSafeRegularFile(candidate, realRoot)
+    if (checked.status === 'forbidden')
+      return new Response('Forbidden', { status: 403 })
+    if (checked.status === 'ok')
+      return buildStaticFileResponse(checked.file, cacheControl, req)
   }
 
   // SPA fallback: serve the root index.html so client-side routing works.
   if (route.spa) {
-    const indexPath = path.join(route.dir, 'index.html')
-    const index = Bun.file(indexPath)
-    if (await index.exists()) {
-      return new Response(index, {
-        status: 200,
-        headers: {
-          'Content-Type': 'text/html; charset=utf-8',
-          'Cache-Control': 'no-cache',
-        },
-      })
-    }
+    const spaChecked = await resolveSafeRegularFile(path.join(route.dir, 'index.html'), realRoot)
+    if (spaChecked.status === 'forbidden')
+      return new Response('Forbidden', { status: 403 })
+    if (spaChecked.status === 'ok')
+      return buildStaticFileResponse(spaChecked.file, 'no-cache', req)
   }
 
   return new Response('Not Found', { status: 404 })

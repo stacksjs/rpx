@@ -485,6 +485,7 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
       const staticRes = await serveStaticFile(staticPath, route.static, {
         mountPath: strip ? route.basePath : undefined,
         search,
+        req,
       })
       return applyImgxTransform(req, pathname, search, route.imgx, staticRes, verbose)
     }
