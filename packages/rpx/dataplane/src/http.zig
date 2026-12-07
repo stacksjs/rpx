@@ -35,6 +35,47 @@ pub const RequestHead = struct {
     }
 };
 
+fn isTchar(b: u8) bool {
+    return switch (b) {
+        '0'...'9', 'A'...'Z', 'a'...'z' => true,
+        '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => true,
+        else => false,
+    };
+}
+
+fn isToken(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |b| {
+        if (!isTchar(b)) return false;
+    }
+    return true;
+}
+
+fn isValidTarget(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |b| {
+        // Visible ASCII only (RFC 9110/9112): rejects spaces, CTLs, NUL, bare CR/LF.
+        if (b < 0x21 or b > 0x7E) return false;
+    }
+    return true;
+}
+
+fn isValidVersion(s: []const u8) bool {
+    return std.mem.eql(u8, s, "HTTP/1.1") or std.mem.eql(u8, s, "HTTP/1.0");
+}
+
+fn isValidFieldValue(s: []const u8) bool {
+    for (s) |b| {
+        // Reject NUL, bare CR/LF, and ASCII CTLs other than HTAB (0x09) and SP (0x20).
+        if (b == 0x7F or (b < 0x20 and b != '\t')) return false;
+    }
+    return true;
+}
+
+fn hasBareCrOrLf(line: []const u8) bool {
+    return std.mem.indexOfAny(u8, line, "\r\n") != null;
+}
+
 /// Parse an HTTP/1.1 request head from `input`, storing headers in `storage`.
 /// Returns null if the head is incomplete (caller should read more and retry),
 /// or an error if it is malformed.
@@ -45,6 +86,7 @@ pub fn parse(input: []const u8, storage: []Header) Error!?RequestHead {
 
     var lines = std.mem.splitSequence(u8, head, "\r\n");
     const request_line = lines.next() orelse return error.Malformed;
+    if (hasBareCrOrLf(request_line)) return error.Malformed;
 
     // request-line: METHOD SP request-target SP HTTP-version
     var tokens = std.mem.splitScalar(u8, request_line, ' ');
@@ -52,19 +94,25 @@ pub fn parse(input: []const u8, storage: []Header) Error!?RequestHead {
     const target = tokens.next() orelse return error.Malformed;
     const version = tokens.next() orelse return error.Malformed;
     if (tokens.next() != null) return error.Malformed; // spurious extra token
-    if (method.len == 0 or target.len == 0) return error.Malformed;
-    if (!std.mem.startsWith(u8, version, "HTTP/")) return error.Malformed;
+    if (!isToken(method)) return error.Malformed;
+    if (!isValidTarget(target)) return error.Malformed;
+    if (!isValidVersion(version)) return error.Malformed;
 
     var count: usize = 0;
     while (lines.next()) |line| {
-        if (line.len == 0) continue; // tolerate a stray empty fold
+        if (line.len == 0) return error.Malformed; // reject empty lines inside header block
+        if (hasBareCrOrLf(line)) return error.Malformed;
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.Malformed;
-        if (colon == 0) return error.Malformed; // empty field name
+        const name = line[0..colon];
+        // Strict RFC 9110 1*tchar: rejects empty names, whitespace before ':', and obs-fold.
+        if (!isToken(name)) return error.Malformed;
+        const raw_value = line[colon + 1 ..];
+        if (!isValidFieldValue(raw_value)) return error.Malformed;
         if (count == storage.len) return error.TooManyHeaders;
         storage[count] = .{
-            .name = line[0..colon],
+            .name = name,
             // Trim optional whitespace around the field value (RFC 9110 OWS).
-            .value = std.mem.trim(u8, line[colon + 1 ..], " \t"),
+            .value = std.mem.trim(u8, raw_value, " \t"),
         };
         count += 1;
     }
@@ -109,26 +157,35 @@ pub fn parseResponse(input: []const u8, storage: []Header) Error!?ResponseHead {
 
     var lines = std.mem.splitSequence(u8, head, "\r\n");
     const status_line = lines.next() orelse return error.Malformed;
+    if (hasBareCrOrLf(status_line)) return error.Malformed;
 
-    // status-line: HTTP-version SP status-code SP [reason-phrase]
+    // status-line: HTTP-version SP status-code [SP reason-phrase]
     var tokens = std.mem.splitScalar(u8, status_line, ' ');
     const version = tokens.next() orelse return error.Malformed;
     const code = tokens.next() orelse return error.Malformed;
     const reason = tokens.rest(); // remainder, may be empty or contain spaces
-    if (!std.mem.startsWith(u8, version, "HTTP/")) return error.Malformed;
+    if (!isValidVersion(version)) return error.Malformed;
     if (code.len != 3) return error.Malformed;
+    for (code) |ch| {
+        if (ch < '0' or ch > '9') return error.Malformed;
+    }
     const status = std.fmt.parseInt(u16, code, 10) catch return error.Malformed;
     if (status < 100 or status > 599) return error.Malformed;
+    if (!isValidFieldValue(reason)) return error.Malformed;
 
     var count: usize = 0;
     while (lines.next()) |line| {
-        if (line.len == 0) continue;
+        if (line.len == 0) return error.Malformed;
+        if (hasBareCrOrLf(line)) return error.Malformed;
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.Malformed;
-        if (colon == 0) return error.Malformed;
+        const name = line[0..colon];
+        if (!isToken(name)) return error.Malformed;
+        const raw_value = line[colon + 1 ..];
+        if (!isValidFieldValue(raw_value)) return error.Malformed;
         if (count == storage.len) return error.TooManyHeaders;
         storage[count] = .{
-            .name = line[0..colon],
-            .value = std.mem.trim(u8, line[colon + 1 ..], " \t"),
+            .name = name,
+            .value = std.mem.trim(u8, raw_value, " \t"),
         };
         count += 1;
     }
@@ -264,6 +321,34 @@ test "response head: incomplete, malformed, and multi-word reason" {
     const head = (try parseResponse("HTTP/1.1 404 Not Found\r\n\r\n", &storage)).?;
     try std.testing.expectEqual(@as(u16, 404), head.status);
     try std.testing.expectEqualStrings("Not Found", head.reason);
+}
+
+test "strict RFC 9110/9112 smuggling defenses reject bare CR/LF, obs-fold, whitespace before colon, CTLs, and bad versions" {
+    var storage: [8]Header = undefined;
+    // Bare LF / bare CR inside header value or request line
+    try std.testing.expectError(error.Malformed, parse("GET / HTTP/1.1\r\nHost: a\nTransfer-Encoding: chunked\r\n\r\n", &storage));
+    try std.testing.expectError(error.Malformed, parse("GET / HTTP/1.1\r\nHost: a\rX-Evil: 1\r\n\r\n", &storage));
+    try std.testing.expectError(error.Malformed, parse("GET /a\nb HTTP/1.1\r\nHost: a\r\n\r\n", &storage));
+    // Whitespace before colon (RFC 9112 §5.1)
+    try std.testing.expectError(error.Malformed, parse("GET / HTTP/1.1\r\nTransfer-Encoding : chunked\r\n\r\n", &storage));
+    try std.testing.expectError(error.Malformed, parse("GET / HTTP/1.1\r\n Host: a\r\n\r\n", &storage));
+    // Obs-fold continuation line
+    try std.testing.expectError(error.Malformed, parse("GET / HTTP/1.1\r\nHost: a\r\n b\r\n\r\n", &storage));
+    // NUL byte / CTLs in target or header value
+    try std.testing.expectError(error.Malformed, parse("GET /\x00admin HTTP/1.1\r\nHost: a\r\n\r\n", &storage));
+    try std.testing.expectError(error.Malformed, parse("GET / HTTP/1.1\r\nHost: a\x00b\r\n\r\n", &storage));
+    try std.testing.expectError(error.Malformed, parse("GET / HTTP/1.1\r\nHost: a\x7fb\r\n\r\n", &storage));
+    // Invalid HTTP versions
+    try std.testing.expectError(error.Malformed, parse("GET / HTTP/9.9\r\nHost: a\r\n\r\n", &storage));
+    try std.testing.expectError(error.Malformed, parse("GET / HTTP/1.11\r\nHost: a\r\n\r\n", &storage));
+    try std.testing.expectError(error.Malformed, parse("GET / HTTP/\r\nHost: a\r\n\r\n", &storage));
+    // Non-tchar method
+    try std.testing.expectError(error.Malformed, parse("GET/1 / HTTP/1.1\r\nHost: a\r\n\r\n", &storage));
+    // Signed or malformed response status code / bare LF in response
+    try std.testing.expectError(error.Malformed, parseResponse("HTTP/1.1 +20 OK\r\n\r\n", &storage));
+    try std.testing.expectError(error.Malformed, parseResponse("HTTP/2.0 200 OK\r\n\r\n", &storage));
+    try std.testing.expectError(error.Malformed, parseResponse("HTTP/1.1 200 OK\r\nX-A: 1\nX-B: 2\r\n\r\n", &storage));
+    try std.testing.expectError(error.Malformed, parseResponse("HTTP/1.1 200 OK\r\nBad Name: 1\r\n\r\n", &storage));
 }
 
 fn withinBuffer(slice: []const u8, buffer: []const u8) bool {

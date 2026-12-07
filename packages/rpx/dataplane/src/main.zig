@@ -337,7 +337,8 @@ fn handleExchange(
                 sendBadRequest(io, client);
                 return .close;
             },
-            .passthrough_stream => {
+            .passthrough_stream => |maybe_sb| {
+                if (maybe_sb) |sb| spooled_opt = sb;
                 req_streams = true;
             },
             .io_error => return .close,
@@ -345,9 +346,15 @@ fn handleExchange(
     }
 
     if (spooled_opt) |*sb| {
-        if (sb.decodedLen() > 0 and body_spool.scanBody(io, sb, &spool_metrics)) {
-            sendForbidden(io, client);
-            return .close;
+        if (!req_streams) {
+            const infected = if (sb.decodedLen() > 0)
+                body_spool.scanBody(io, sb, &spool_metrics) catch return .close
+            else
+                false;
+            if (infected) {
+                sendForbidden(io, client);
+                return .close;
+            }
         }
         const waf_blocked = switch (sb.storage) {
             .in_memory => |m| inspector.inspectRequest(req_head, m.decoded),
