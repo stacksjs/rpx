@@ -13,59 +13,76 @@ export function isWildcardPattern(pattern: string): boolean {
   return pattern.startsWith('*.')
 }
 
+function normalizeHostname(host: string): string {
+  const lower = host.toLowerCase()
+  return lower.endsWith('.') ? lower.slice(0, -1) : lower
+}
+
 /**
  * True if `hostname` matches the wildcard `pattern` (`*.suffix`). A wildcard
- * matches exactly one or more leading labels — `*.example.com` matches
- * `a.example.com` and `a.b.example.com`, but NOT the bare apex `example.com`.
+ * matches one or more leading labels — `*.example.com` matches `a.example.com`
+ * and `a.b.example.com`, but NOT the bare apex `example.com` or `.example.com`.
  */
 export function matchesWildcard(hostname: string, pattern: string): boolean {
   if (!isWildcardPattern(pattern))
     return false
-  const suffix = pattern.slice(1) // '*.example.com' → '.example.com'
-  return hostname.length > suffix.length && hostname.endsWith(suffix)
+  const h = normalizeHostname(hostname)
+  if (h.startsWith('.'))
+    return false
+  const suffix = normalizeHostname(pattern).slice(1) // '*.example.com' → '.example.com'
+  return h.length > suffix.length && h.endsWith(suffix)
 }
 
 /**
- * Find the route value for `hostname` in a host-keyed map. Exact match wins;
- * otherwise the matching wildcard with the longest (most-specific) suffix wins.
- * Returns `undefined` when nothing matches.
+ * Find the route value for `hostname` in a host-keyed map in O(labels) time.
+ * Exact match wins; otherwise the matching wildcard with the longest
+ * (most-specific) suffix wins.
  */
 export function matchHost<T>(table: Map<string, T>, hostname: string): T | undefined {
-  const exact = table.get(hostname)
+  const h = normalizeHostname(hostname)
+  if (!h)
+    return undefined
+  const exact = table.get(h)
   if (exact !== undefined)
     return exact
+  if (h.startsWith('.'))
+    return undefined
 
-  let best: T | undefined
-  let bestLen = -1
-  for (const [pattern, value] of table) {
-    if (!isWildcardPattern(pattern))
-      continue
-    if (matchesWildcard(hostname, pattern)) {
-      const len = pattern.length - 1 // length of the matched suffix
-      if (len > bestLen) {
-        bestLen = len
-        best = value
-      }
-    }
+  // Walk dots left-to-right: first hit is guaranteed to be the longest suffix.
+  let dot = h.indexOf('.', 1)
+  while (dot !== -1) {
+    const candidate = `*${h.slice(dot)}`
+    const found = table.get(candidate)
+    if (found !== undefined)
+      return found
+    dot = h.indexOf('.', dot + 1)
   }
-  return best
+  return undefined
 }
 
 /**
  * May a plaintext hit for `hostname` start on-demand issuance?
  *
- * Only for a host the gateway routes: an exact route, or a wildcard one. A
- * wildcard route that has a wildcard certificate of its own is served by
- * that certificate, so names under it are never issued one each: behind
- * wildcard DNS any stranger can make up names (deeper ones too, which the
- * certificate does not cover), and each issuance would spend the domain's
- * Let's Encrypt quota. A wildcard route without one keeps reactive issuance.
+ * Only for a host the gateway routes: an exact route, or the most-specific
+ * matching wildcard route. Checking only the winning wildcard avoids issuing
+ * per-subdomain certs when a shadowed broader wildcard lacks a cert.
  */
 export function reactiveIssuanceAllowed(hostname: string, routeHosts: Set<string>, hasServerName: (name: string) => boolean): boolean {
-  if (routeHosts.has(hostname))
+  const h = normalizeHostname(hostname)
+  if (routeHosts.has(h) || routeHosts.has(hostname))
     return true
-  const patterns = [...routeHosts].filter(pattern => matchesWildcard(hostname, pattern))
-  if (patterns.length === 0)
+  let bestPattern: string | undefined
+  let bestLen = -1
+  for (const pattern of routeHosts) {
+    if (matchesWildcard(h, pattern)) {
+      const len = pattern.length - 1
+      if (len > bestLen) {
+        bestLen = len
+        bestPattern = pattern
+      }
+    }
+  }
+  if (!bestPattern)
     return false
-  return patterns.some(pattern => !hasServerName(pattern))
+  return !hasServerName(bestPattern)
 }

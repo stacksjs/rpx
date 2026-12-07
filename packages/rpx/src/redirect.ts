@@ -41,8 +41,18 @@ const DEFAULT_REDIRECT_STATUS = 301 as const
 export function resolveRedirect(input: string | RedirectRouteConfig): ResolvedRedirect {
   const cfg = typeof input === 'string' ? { to: input } : input
   let to = (cfg.to ?? '').trim()
-  if (to && !/^[a-z][\w+.-]*:\/\//i.test(to))
-    to = `https://${to}`
+  if (to) {
+    if (to.startsWith('//')) {
+      to = `https://${to.replace(/^\/+/, '')}`
+    }
+    else if (/^[a-z][\w+.-]*:/i.test(to)) {
+      if (!/^https?:\/\//i.test(to))
+        throw new Error(`Unsupported redirect URL scheme in ${JSON.stringify(to)} (only http:// and https:// are allowed)`)
+    }
+    else {
+      to = `https://${to}`
+    }
+  }
   to = to.replace(/\/+$/, '')
   return {
     to,
@@ -53,13 +63,25 @@ export function resolveRedirect(input: string | RedirectRouteConfig): ResolvedRe
 
 /**
  * Build the `Location` value for a redirect route. With `preservePath` the
- * request `pathname` + `search` (e.g. `/a/b?x=1`) is appended to the target
- * base; otherwise the bare target is used. `pathname` always starts with `/`
- * and `search` carries its own leading `?` (or is empty).
+ * request `pathname` + `search` (e.g. `/a/b?x=1`) is appended cleanly to the
+ * target base (merging query strings if `to` already carries one); otherwise
+ * the bare target is used.
  */
 export function buildRedirectLocation(redirect: ResolvedRedirect, pathname: string, search: string): string {
   if (!redirect.preservePath)
     return redirect.to || '/'
-  const tail = `${pathname}${search}`
+
+  const safePath = redirect.to ? pathname : pathname.replace(/^\/+/, '/')
+  const qIdx = redirect.to.indexOf('?')
+  if (qIdx !== -1) {
+    const baseWithoutQuery = redirect.to.slice(0, qIdx).replace(/\/+$/, '')
+    const baseQuery = redirect.to.slice(qIdx + 1)
+    const reqQuery = search.startsWith('?') ? search.slice(1) : search
+    const mergedQuery = [baseQuery, reqQuery].filter(Boolean).join('&')
+    const suffix = safePath === '/' ? '/' : safePath
+    return `${baseWithoutQuery}${suffix}${mergedQuery ? `?${mergedQuery}` : ''}`
+  }
+
+  const tail = `${safePath}${search}`
   return tail === '/' ? `${redirect.to}/` : `${redirect.to}${tail}`
 }

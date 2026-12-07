@@ -20,7 +20,7 @@
  * Kept dependency-free and pure so it's reusable from both the daemon and the
  * in-process multi-proxy path, and trivially unit-testable.
  */
-import { isWildcardPattern, matchesWildcard } from './host-match'
+import * as path from 'node:path'
 
 /** One path-scoped route under a host. */
 export interface PathRoute<T> {
@@ -40,14 +40,40 @@ export interface PathRoute<T> {
 export type HostRoutes<T> = Map<string, Array<PathRoute<T>>>
 
 /**
+ * Canonicalize an incoming URL pathname for route/auth matching so `//admin`,
+ * `/%61dmin`, or `/foo/../admin` cannot bypass path-scoped routing or auth.
+ */
+export function canonicalizeRoutePath(pathname: string): string {
+  // Fast path for ordinary normalized paths without `%`, `//`, or `.` segments.
+  if (
+    pathname.length > 0
+    && pathname.charCodeAt(0) === 47
+    && !pathname.includes('%')
+    && !pathname.includes('//')
+    && !pathname.includes('/.')
+  ) {
+    return pathname
+  }
+  let decoded = pathname
+  try {
+    decoded = decodeURIComponent(pathname)
+  }
+  catch {
+    decoded = pathname
+  }
+  const normalized = path.posix.normalize(`/${decoded}`)
+  return normalized.replace(/^\/+/, '/')
+}
+
+/**
  * Normalize a path prefix to a leading-slash, no-trailing-slash form so prefix
  * comparisons are predictable. `''`/`undefined`/`'/'` all normalize to `'/'`
  * (the host default). `'/api/'` → `'/api'`, `'docs'` → `'/docs'`.
  */
-export function normalizePathPrefix(path: string | undefined): string {
-  if (!path || path === '/')
+export function normalizePathPrefix(pathInput: string | undefined): string {
+  if (!pathInput || pathInput === '/')
     return '/'
-  let p = path.trim()
+  let p = pathInput.trim()
   if (!p.startsWith('/'))
     p = `/${p}`
   // Strip trailing slashes (but keep the root '/').
@@ -56,35 +82,38 @@ export function normalizePathPrefix(path: string | undefined): string {
 }
 
 /**
- * True if `pathname` is matched by the prefix `prefix`. The root prefix `'/'`
- * matches everything. A non-root prefix matches when the pathname equals it
- * (`/api`), or continues with a `/` (`/api/x`) — so `/api` does NOT match
- * `/apifoo`, only a real path-segment boundary.
+ * True if `pathname` is matched by the prefix `prefix`. Zero-allocation check
+ * on the hot path: exact match or followed immediately by `'/'` (charCode 47).
  */
 export function pathPrefixMatches(pathname: string, prefix: string): boolean {
   if (prefix === '/')
     return true
-  if (pathname === prefix)
-    return true
-  return pathname.startsWith(`${prefix}/`)
+  if (pathname.length < prefix.length || !pathname.startsWith(prefix))
+    return false
+  return pathname.length === prefix.length || pathname.charCodeAt(prefix.length) === 47
+}
+
+function normalizeHostKey(host: string): string {
+  const lower = host.trim().toLowerCase()
+  return lower.endsWith('.') ? lower.slice(0, -1) : lower
 }
 
 /**
  * Build a {@link HostRoutes} table from a flat list of entries. Entries are
- * grouped by host; within each host the path-routes are sorted longest-prefix
- * first so {@link matchHostRoute} can take the first match. If two entries
- * collide on the same (host, path) the later one wins (matching `Map.set`).
+ * grouped by lowercased host; within each host the path-routes are sorted
+ * longest-prefix first so {@link matchHostRoute} can take the first match.
  */
 export function buildHostRoutes<T>(
   entries: Array<{ host: string, path?: string, route: T }>,
 ): HostRoutes<T> {
   const byHost = new Map<string, Map<string, T>>()
   for (const e of entries) {
+    const hostKey = normalizeHostKey(e.host)
     const prefix = normalizePathPrefix(e.path)
-    let paths = byHost.get(e.host)
+    let paths = byHost.get(hostKey)
     if (!paths) {
       paths = new Map<string, T>()
-      byHost.set(e.host, paths)
+      byHost.set(hostKey, paths)
     }
     paths.set(prefix, e.route)
   }
@@ -92,8 +121,8 @@ export function buildHostRoutes<T>(
   const table: HostRoutes<T> = new Map()
   for (const [host, paths] of byHost) {
     const list: Array<PathRoute<T>> = []
-    for (const [path, route] of paths)
-      list.push({ path, route })
+    for (const [p, route] of paths)
+      list.push({ path: p, route })
     // Longest prefix first; '/' (length 1) naturally sorts last as the default.
     list.sort((a, b) => b.path.length - a.path.length)
     table.set(host, list)
@@ -102,45 +131,43 @@ export function buildHostRoutes<T>(
 }
 
 /**
- * Find the path-route list for `hostname` in a {@link HostRoutes} table. Exact
- * host match wins; otherwise the most-specific (deepest-suffix) wildcard wins —
- * mirroring {@link import('./host-match').matchHost}.
+ * Find the path-route list for `hostname` in a {@link HostRoutes} table in
+ * O(labels) time. Exact host match wins; otherwise the most-specific wildcard.
  */
 export function matchHostList<T>(table: HostRoutes<T>, hostname: string): Array<PathRoute<T>> | undefined {
-  const exact = table.get(hostname)
+  const h = normalizeHostKey(hostname)
+  if (!h)
+    return undefined
+  const exact = table.get(h)
   if (exact !== undefined)
     return exact
+  if (h.startsWith('.'))
+    return undefined
 
-  let best: Array<PathRoute<T>> | undefined
-  let bestLen = -1
-  for (const [pattern, value] of table) {
-    if (!isWildcardPattern(pattern))
-      continue
-    if (matchesWildcard(hostname, pattern)) {
-      const len = pattern.length - 1
-      if (len > bestLen) {
-        bestLen = len
-        best = value
-      }
-    }
+  let dot = h.indexOf('.', 1)
+  while (dot !== -1) {
+    const found = table.get(`*${h.slice(dot)}`)
+    if (found !== undefined)
+      return found
+    dot = h.indexOf('.', dot + 1)
   }
-  return best
+  return undefined
 }
 
 /**
- * Resolve a (hostname, pathname) pair to a single route value. First the host
- * is resolved ({@link matchHostList}); then the longest matching path prefix
- * within that host wins. Returns `undefined` when no host matches, or a host
- * matches but no path prefix (including the `'/'` default) covers the request.
+ * Resolve a (hostname, pathname) pair to a single route value. Canonicalizes
+ * `pathname` before matching so `//prefix` or `/%61dmin` cannot bypass a
+ * path-scoped route.
  */
 export function matchHostRoute<T>(table: HostRoutes<T>, hostname: string, pathname: string): T | undefined {
   const list = matchHostList(table, hostname)
   if (!list)
     return undefined
-  // `list` is pre-sorted longest-prefix-first, so the first match is the most
-  // specific one ('/' is last and matches everything as the host default).
+  const matchPath = list.length === 1 && list[0]!.path === '/'
+    ? pathname
+    : canonicalizeRoutePath(pathname)
   for (const entry of list) {
-    if (pathPrefixMatches(pathname, entry.path))
+    if (pathPrefixMatches(matchPath, entry.path))
       return entry.route
   }
   return undefined
