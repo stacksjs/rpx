@@ -1,11 +1,12 @@
-import { execSync } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { readCertSha256Fingerprint } from './cert-inspect'
-import { debugLog, execSudoSync } from './utils'
+import { parseSha256HashesFromSecurityListing, readCertCommonName, readCertSha256Fingerprint } from './cert-inspect'
+import { debugLog, execSudoFileSync } from './utils'
 
 /** Chrome/Edge need SSL + basic trust policies — plain trustRoot often leaves "trust settings: 0". */
 export const MACOS_CA_TRUST_FLAGS = '-d -r trustRoot -p ssl -p basic'
+export const MACOS_CA_TRUST_ARGS: readonly string[] = ['-d', '-r', 'trustRoot', '-p', 'ssl', '-p', 'basic']
 
 export const MACOS_SYSTEM_KEYCHAIN = '/Library/Keychains/System.keychain'
 
@@ -29,17 +30,19 @@ export function listCertSha256HashesByCommonName(
   keychain: string,
   commonName: string = RPX_ROOT_CA_COMMON_NAME,
 ): string[] {
-  const listing = execSync(
-    `security find-certificate -a -c "${commonName}" -Z "${keychain}" 2>/dev/null || true`,
-    { encoding: 'utf8' },
-  )
-  const hashes: string[] = []
-  for (const line of listing.split('\n')) {
-    const match = line.match(/SHA-256 hash:\s*([A-F0-9]+)/i)
-    if (match)
-      hashes.push(match[1]!.toUpperCase())
+  if (process.platform !== 'darwin')
+    return []
+  try {
+    const listing = execFileSync(
+      'security',
+      ['find-certificate', '-a', '-c', commonName, '-Z', keychain],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
+    )
+    return parseSha256HashesFromSecurityListing(listing)
   }
-  return hashes
+  catch {
+    return []
+  }
 }
 
 export interface PruneStaleRootCasOptions {
@@ -61,7 +64,7 @@ export function pruneStaleRootCas(options: PruneStaleRootCasOptions): void {
   if (!keep)
     return
 
-  const commonName = options.commonName ?? RPX_ROOT_CA_COMMON_NAME
+  const commonName = options.commonName ?? readCertCommonName(options.caPath) ?? RPX_ROOT_CA_COMMON_NAME
   const keychains = options.keychains ?? getMacosTrustKeychains()
 
   for (const keychain of keychains) {
@@ -70,9 +73,9 @@ export function pruneStaleRootCas(options: PruneStaleRootCasOptions): void {
         continue
       try {
         if (keychain.startsWith('/Library'))
-          execSudoSync(`security delete-certificate -Z ${hash} "${keychain}"`)
+          execSudoFileSync('security', ['delete-certificate', '-Z', hash, keychain])
         else
-          execSync(`security delete-certificate -Z ${hash} "${keychain}"`, { stdio: 'ignore' })
+          execFileSync('security', ['delete-certificate', '-Z', hash, keychain], { stdio: 'ignore' })
         debugLog('ssl', `Removed stale Root CA ${hash} from ${keychain}`, options.verbose)
       }
       catch { /* already removed */ }
@@ -82,7 +85,6 @@ export function pruneStaleRootCas(options: PruneStaleRootCasOptions): void {
 
 /**
  * True when the Root CA is trusted for SSL to `serverName` (macOS verify-cert).
- * On other platforms, falls back to fingerprint presence in trust stores.
  */
 export function isRootCaTrustedForSsl(
   caPath: string,
@@ -90,18 +92,19 @@ export function isRootCaTrustedForSsl(
   options?: { verbose?: boolean },
 ): boolean {
   if (process.platform !== 'darwin')
-    return isRootCaFingerprintInKeychains(caPath, options)
+    return false
 
   try {
-    const out = execSync(
-      `security verify-cert -c "${caPath}" -s "${serverName}" -l -L -R ssl 2>&1`,
-      { encoding: 'utf8' },
+    execFileSync(
+      'security',
+      ['verify-cert', '-c', caPath, '-s', serverName, '-l', '-L', '-R', 'ssl'],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
     )
-    const ok = out.includes('successful')
-    debugLog('ssl', `verify-cert ${serverName}: ${ok ? 'trusted' : 'not trusted'}`, options?.verbose)
-    return ok
+    debugLog('ssl', `verify-cert ${serverName}: trusted`, options?.verbose)
+    return true
   }
   catch {
+    debugLog('ssl', `verify-cert ${serverName}: not trusted`, options?.verbose)
     return false
   }
 }
@@ -110,21 +113,26 @@ export function isRootCaFingerprintInKeychains(
   caPath: string,
   options?: { verbose?: boolean },
 ): boolean {
+  if (process.platform !== 'darwin')
+    return false
+
   const fp = readCertSha256Fingerprint(caPath)
   if (!fp)
     return false
 
+  const cn = readCertCommonName(caPath)
   for (const keychain of getMacosTrustKeychains()) {
     try {
-      const listing = execSync(`security find-certificate -a -Z "${keychain}" 2>/dev/null || true`, { encoding: 'utf8' })
-      for (const line of listing.split('\n')) {
-        if (line.toUpperCase().includes('SHA-256')) {
-          const lineFp = line.split('=').pop()!.replace(/SHA-256\s+hash:\s*/gi, '').replace(/:/g, '').trim().toUpperCase()
-          if (lineFp === fp) {
-            debugLog('ssl', `Root CA fingerprint found in ${keychain}`, options?.verbose)
-            return true
-          }
-        }
+      const args = cn
+        ? ['find-certificate', '-a', '-c', cn, '-Z', keychain]
+        : ['find-certificate', '-a', '-Z', keychain]
+      const listing = execFileSync('security', args, {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      })
+      if (parseSha256HashesFromSecurityListing(listing).includes(fp)) {
+        debugLog('ssl', `Root CA fingerprint found in ${keychain}`, options?.verbose)
+        return true
       }
     }
     catch { /* try next keychain */ }
@@ -156,15 +164,16 @@ export function trustRootCaForBrowsers(
 
   const loginKeychain = getMacosLoginKeychainPath()
   try {
-    execSync(
-      `security add-trusted-cert ${MACOS_CA_TRUST_FLAGS} -k "${loginKeychain}" "${caPath}"`,
+    execFileSync(
+      'security',
+      ['add-trusted-cert', ...MACOS_CA_TRUST_ARGS, '-k', loginKeychain, caPath],
       { stdio: 'ignore' },
     )
   }
   catch { /* may already exist — re-apply trust below */ }
 
   try {
-    execSudoSync(`security add-trusted-cert ${MACOS_CA_TRUST_FLAGS} -k ${MACOS_SYSTEM_KEYCHAIN} "${caPath}"`)
+    execSudoFileSync('security', ['add-trusted-cert', ...MACOS_CA_TRUST_ARGS, '-k', MACOS_SYSTEM_KEYCHAIN, caPath])
   }
   catch {
     return false

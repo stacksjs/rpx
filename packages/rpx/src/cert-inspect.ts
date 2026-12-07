@@ -1,4 +1,6 @@
-import { getCertCommonName, getCertSha256Fingerprint, isCertValidForDomain, verifyServerChain } from '@stacksjs/tlsx'
+import { X509Certificate } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { getCertCommonName, getCertSha256Fingerprint, verifyServerChain } from '@stacksjs/tlsx'
 
 // Cert inspection lives in tlsx (Node's crypto.X509Certificate under the hood) —
 // rpx just adapts the results to its null-on-failure contract. Never openssl.
@@ -32,7 +34,8 @@ export function readCertCommonName(certPath: string): string | null {
 
 export function certIncludesSanHostnames(certPath: string, hostnames: string[]): boolean {
   try {
-    return hostnames.every(host => isCertValidForDomain(certPath, host))
+    const x509 = new X509Certificate(readFileSync(certPath))
+    return hostnames.every(host => Boolean(x509.checkHost(host)))
   }
   catch {
     return false

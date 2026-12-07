@@ -12,7 +12,7 @@
 import type { CertificateOptions } from '@stacksjs/tlsx'
 import type { DefaultTlsContext, SniTlsEntry } from './sni'
 import type { LocalCaConfig, OnDemandTlsConfig } from './types'
-import { X509Certificate, createPrivateKey } from 'node:crypto'
+import { X509Certificate, createPrivateKey, randomUUID } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import { isIP } from 'node:net'
 import * as path from 'node:path'
@@ -64,22 +64,33 @@ export interface ResolvedLocalCaConfig {
  * also claims (the two flows would fight over one SNI name, and ACME would be
  * asked for a name it can never issue).
  */
+const LOCAL_CA_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/
+
 export function resolveLocalCaConfig(cfg: LocalCaConfig, onDemandTls?: OnDemandTlsConfig): ResolvedLocalCaConfig {
   if (!cfg || typeof cfg.dir !== 'string' || cfg.dir.trim() === '')
     throw new Error('localCa.dir is required')
 
-  const hosts = [...new Set((cfg.hosts ?? []).map(h => String(h).trim().toLowerCase()).filter(Boolean))]
+  const hosts = [...new Set((cfg.hosts ?? []).map(h => String(h).trim().toLowerCase().replace(/\.+$/, '')).filter(Boolean))]
   if (hosts.length === 0)
     throw new Error('localCa.hosts must name at least one host')
   for (const host of hosts) {
-    if (host.startsWith('*') || host.includes('/') || host.includes(':') || host.includes(' ') || isIP(host) !== 0)
+    if (host.length > 253 || !LOCAL_CA_HOST_RE.test(host) || isIP(host) !== 0)
       throw new Error(`localCa.hosts entry ${JSON.stringify(host)} is not a hostname (wildcards are not supported; put IP addresses in localCa.ips)`)
   }
 
-  const ips = [...new Set((cfg.ips ?? []).map(ip => String(ip).trim()).filter(Boolean))]
-  for (const ip of ips) {
+  const ips: string[] = []
+  const seenCanonicalIps = new Set<string>()
+  for (const rawIp of cfg.ips ?? []) {
+    const ip = String(rawIp).trim()
+    if (!ip)
+      continue
     if (isIP(ip) === 0)
       throw new Error(`localCa.ips entry ${JSON.stringify(ip)} is not an IP address`)
+    const canon = canonicalIp(ip)
+    if (seenCanonicalIps.has(canon))
+      continue
+    seenCanonicalIps.add(canon)
+    ips.push(ip)
   }
 
   if (onDemandTls?.enabled) {
@@ -330,8 +341,14 @@ export async function ensureLocalCa(cfg: LocalCaConfig, options: EnsureLocalCaOp
     const leaf = await tlsx.generateCertificate(leafOptions)
     cert = leaf.certificate
     key = leaf.privateKey
-    await fs.writeFile(paths.keyPath, key, { mode: 0o600 })
-    await fs.writeFile(paths.certPath, cert)
+    const suffix = `${process.pid}.${randomUUID().slice(0, 8)}.tmp`
+    const tmpKey = `${paths.keyPath}.${suffix}`
+    const tmpCert = `${paths.certPath}.${suffix}`
+    await fs.writeFile(tmpKey, key, { encoding: 'utf8', mode: 0o600 })
+    await fs.chmod(tmpKey, 0o600).catch(() => {})
+    await fs.writeFile(tmpCert, cert, { encoding: 'utf8', mode: 0o644 })
+    await fs.rename(tmpKey, paths.keyPath)
+    await fs.rename(tmpCert, paths.certPath)
     if (verbose)
       log.success(`Minted local certificate for ${[...resolved.hosts, ...resolved.ips].join(', ')} (${renewalReason})`)
   }
