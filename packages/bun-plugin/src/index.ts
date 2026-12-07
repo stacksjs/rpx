@@ -1,43 +1,200 @@
 import type { BunPlugin } from 'bun'
 import type { PluginBuilder, RpxPluginOptions } from './types'
+import * as fsp from 'node:fs/promises'
 import path from 'node:path'
 import * as process from 'node:process'
 import {
-  cleanup,
+  cleanup as defaultCleanup,
   colors,
-  httpsConfig,
-  startProxies,
+  startProxies as defaultStartProxies,
 } from '@stacksjs/rpx'
-import { execAsync, needsSudoAccess } from './utils'
+import { execFileAsync, needsSudoAccess, resolvePluginHttps, sanitizeDomainLabel } from './utils'
+
+async function resolveDefaultDomain(userDomain?: string): Promise<string> {
+  if (userDomain)
+    return userDomain
+
+  try {
+    const pkgPath = path.join(process.cwd(), 'package.json')
+    const raw = await fsp.readFile(pkgPath, 'utf8')
+    const pkg = JSON.parse(raw) as { name?: unknown }
+    const label = typeof pkg.name === 'string' ? sanitizeDomainLabel(pkg.name) : 'app'
+    return `${label}.localhost`
+  }
+  catch {
+    return 'app.localhost'
+  }
+}
+
+export interface RpxServeHandle<TServer extends { port?: number, stop: (closeActiveConnections?: boolean) => void | Promise<void> } = ReturnType<typeof Bun.serve>> {
+  server: TServer
+  domain: string
+  stop: (closeActiveConnections?: boolean) => Promise<void>
+}
 
 /**
- * A Bun plugin to provide custom domain names for local development
- * instead of using localhost:port
+ * Start a `Bun.serve` server and front it with `rpx` on a custom local domain.
+ * Detects the actual bound port (including ephemeral `port: 0`), preserves any
+ * custom `TlsConfig`, and tears down both the Bun server and rpx on `stop()`.
  */
-function RpxBunPlugin(options: RpxPluginOptions = {}): BunPlugin {
+export async function serveWithRpx(
+  serveOptions: Parameters<typeof Bun.serve>[0],
+  rpxOptions: RpxPluginOptions = {},
+): Promise<RpxServeHandle> {
   const {
     enabled = true,
     domain: userDomain,
     https = false,
     verbose = false,
     cleanUrls = false,
+    changeOrigin = false,
+    cleanup: cleanupOpts = { hosts: true, certs: false },
+    _deps,
+  } = rpxOptions
+
+  const startProxiesFn = _deps?.startProxies ?? defaultStartProxies
+  const cleanupFn = _deps?.cleanup ?? defaultCleanup
+
+  const server = Bun.serve(serveOptions)
+  const domain = await resolveDefaultDomain(userDomain)
+
+  if (enabled && typeof server.port === 'number' && server.port > 0) {
+    await startProxiesFn({
+      from: `localhost:${server.port}`,
+      to: domain,
+      https: resolvePluginHttps(https, domain),
+      cleanup: cleanupOpts,
+      cleanUrls,
+      changeOrigin,
+      verbose,
+      vitePluginUsage: true,
+    })
+  }
+
+  let stopped = false
+  const stop = async (closeActiveConnections = true): Promise<void> => {
+    if (stopped)
+      return
+    stopped = true
+    server.stop(closeActiveConnections)
+    if (enabled) {
+      await cleanupFn({
+        domains: [domain],
+        hosts: typeof cleanupOpts === 'boolean' ? cleanupOpts : cleanupOpts?.hosts,
+        certs: typeof cleanupOpts === 'boolean' ? cleanupOpts : cleanupOpts?.certs,
+        verbose,
+        vitePluginUsage: true,
+      })
+    }
+  }
+
+  return { server, domain, stop }
+}
+
+/**
+ * A Bun plugin to provide custom domain names for local development
+ * instead of using localhost:port.
+ *
+ * When passed a `port` option (or used with a custom builder exposing `.serve`),
+ * it starts rpx and registers clean signal teardown without calling `process.exit`
+ * or installing broken `async` `'exit'` listeners. For direct `Bun.serve` apps,
+ * prefer {@link serveWithRpx}.
+ */
+function RpxBunPlugin(options: RpxPluginOptions = {}): BunPlugin {
+  const {
+    enabled = true,
+    domain: userDomain,
+    port: configuredPort,
+    https = false,
+    verbose = false,
+    cleanUrls = false,
+    changeOrigin = false,
     cleanup: cleanupOpts = {
       hosts: true,
       certs: false,
     },
+    _deps,
   } = options
 
-  // Store server instance and port to clean up later
-  let serverPort: number | null = null
-  let domain: string = ''
+  const startProxiesFn = _deps?.startProxies ?? defaultStartProxies
+  const cleanupFn = _deps?.cleanup ?? defaultCleanup
+
+  let serverPort: number | null = configuredPort ?? null
+  let domain = ''
   let isProxyStarted = false
   let isCleaningUp = false
-  let hasSudoAccess = false
   let cleanupPromise: Promise<void> | null = null
 
   const debug = (...args: unknown[]) => {
     if (verbose)
       console.error('[bun-plugin-rpx]', ...args)
+  }
+
+  const exitHandler = async () => {
+    if (!domain || !isProxyStarted || isCleaningUp) {
+      debug('Skipping cleanup - proxy not started or already cleaning')
+      return cleanupPromise ?? undefined
+    }
+
+    isCleaningUp = true
+    debug('Starting cleanup process')
+
+    try {
+      cleanupPromise = cleanupFn({
+        domains: [domain],
+        hosts: typeof cleanupOpts === 'boolean' ? cleanupOpts : cleanupOpts?.hosts,
+        certs: typeof cleanupOpts === 'boolean' ? cleanupOpts : cleanupOpts?.certs,
+        verbose,
+        vitePluginUsage: true,
+      })
+
+      await cleanupPromise
+      isProxyStarted = false
+      debug('Cleanup completed successfully')
+    }
+    catch (error) {
+      console.error('Error during cleanup:', error)
+    }
+    finally {
+      isCleaningUp = false
+      cleanupPromise = null
+    }
+  }
+
+  async function startRpx(port: number): Promise<void> {
+    if (!port) {
+      debug('No port provided, cannot start proxy')
+      return
+    }
+
+    debug(`Starting RPX: ${domain} -> localhost:${port}`)
+
+    const config = {
+      from: `localhost:${port}`,
+      to: domain,
+      https: resolvePluginHttps(https, domain),
+      cleanup: cleanupOpts,
+      cleanUrls,
+      changeOrigin,
+      verbose,
+      vitePluginUsage: true,
+    }
+
+    const colorUrl = (url: string) => colors.cyan(url.replace(/:(\d+)\//, (_, p) => `:${colors.bold(p)}/`))
+
+    await startProxiesFn(config)
+    isProxyStarted = true
+
+    if (verbose) {
+      const protocol = https ? 'https' : 'http'
+      const proxiedUrl = `${protocol}://${domain}/`
+
+      console.error(`\n  ${colors.green('➜')}  ${colors.bold('Local')}:   http://localhost:${port}`)
+      console.error(`  ${colors.green('➜')}  ${colors.bold('Proxied URL')}: ${colorUrl(proxiedUrl)}`)
+
+      if (https)
+        console.error(`  ${colors.green('➜')}  ${colors.bold('SSL')}: ${colors.dim('TLS 1.2/1.3, HTTP/2')}`)
+    }
   }
 
   return {
@@ -48,34 +205,20 @@ function RpxBunPlugin(options: RpxPluginOptions = {}): BunPlugin {
         return
       }
 
-      // Get the project name from package.json as a fallback domain
-      let projectName = ''
-      try {
-        const pkgPath = path.join(process.cwd(), 'package.json')
-        const pkg = await import(pkgPath, {
-          with: { type: 'json' },
-        })
-        projectName = pkg.default.name || 'app'
-      }
-      catch {
-        projectName = 'app'
-      }
+      domain = await resolveDefaultDomain(userDomain)
 
-      // Use provided domain or fallback to projectName.localhost
-      domain = userDomain || `${projectName}.localhost`
-
-      // Check if we need sudo access early
-      if (https || (!domain.includes('localhost') && !domain.includes('127.0.0.1'))) {
+      // Only check/acquire sudo interactively when running in a TTY with no injected test deps
+      if (!_deps && process.stdin.isTTY && (https || (!domain.includes('localhost') && !domain.includes('127.0.0.1')))) {
         try {
           const needsSudo = await needsSudoAccess({
             domain,
-            https: !!https,
+            https,
             verbose,
           })
 
           if (needsSudo) {
             debug('Sudo access required for setup')
-            hasSudoAccess = await checkInitialSudo()
+            let hasSudoAccess = await checkInitialSudo()
 
             if (!hasSudoAccess) {
               process.stdout.write('\nSudo access required for proxy setup.\n')
@@ -88,8 +231,7 @@ function RpxBunPlugin(options: RpxPluginOptions = {}): BunPlugin {
               hasSudoAccess = exitCode === 0
 
               if (!hasSudoAccess) {
-                console.error('Failed to get sudo access. Please try again.')
-                process.exit(1)
+                throw new Error('Failed to get sudo access. Please try again.')
               }
             }
           }
@@ -99,130 +241,44 @@ function RpxBunPlugin(options: RpxPluginOptions = {}): BunPlugin {
         }
       }
 
-      // Hook into serve to intercept port and start rpx
+      // If a custom builder exposes `.serve()`, wrap it safely; otherwise if an
+      // explicit `port` was configured, start rpx directly.
       const buildWithServe = build as unknown as PluginBuilder
-      const originalServe = buildWithServe.serve
+      if (typeof buildWithServe.serve === 'function') {
+        const originalServe = buildWithServe.serve
+        buildWithServe.serve = (serveOpts?) => {
+          const server = originalServe(serveOpts)
+          const originalStart = server.start
 
-      buildWithServe.serve = (options?) => {
-        // Store the original serve function result
-        const server = originalServe(options)
-        const originalStart = server.start
+          server.start = async (...args) => {
+            const result = await originalStart.apply(server, args)
+            serverPort = result.port
 
-        server.start = async (...args) => {
-          // Start the original server
-          const result = await originalStart.apply(server, args)
+            if (serverPort && !isProxyStarted) {
+              await startRpx(serverPort)
+            }
 
-          // Get the port from the server
-          serverPort = result.port
-
-          if (serverPort && !isProxyStarted) {
-            await startRpx(serverPort)
-            isProxyStarted = true
+            return result
           }
 
-          return result
-        }
-
-        return server
-      }
-
-      // Setup exit handler
-      const exitHandler = async () => {
-        if (!domain || isCleaningUp) {
-          debug('Skipping cleanup - no domain or already cleaning')
-          return
-        }
-
-        isCleaningUp = true
-        debug('Starting cleanup process')
-
-        try {
-          cleanupPromise = cleanup({
-            domains: [domain],
-            hosts: typeof cleanupOpts === 'boolean' ? cleanupOpts : cleanupOpts?.hosts,
-            certs: typeof cleanupOpts === 'boolean' ? cleanupOpts : cleanupOpts?.certs,
-            verbose,
-          })
-
-          await cleanupPromise
-          debug('Cleanup completed successfully')
-        }
-        catch (error) {
-          console.error('Error during cleanup:', error)
-        }
-        finally {
-          isCleaningUp = false
-          cleanupPromise = null
+          return server
         }
       }
+      else if (serverPort && !isProxyStarted) {
+        await startRpx(serverPort)
+      }
 
-      // Handle process exit - cleanup is handled by the rpx library
-      process.once('SIGINT', exitHandler)
-      process.once('SIGTERM', exitHandler)
-      process.once('beforeExit', exitHandler)
-      process.once('exit', async () => {
-        if (cleanupPromise) {
-          try {
-            await cleanupPromise
-          }
-          catch (error) {
-            console.error('Cleanup failed during exit:', error)
-            process.exit(1)
-          }
-        }
-      })
+      // Register async cleanup on SIGINT/SIGTERM/beforeExit only (never an async 'exit' listener).
+      process.once('SIGINT', () => { void exitHandler() })
+      process.once('SIGTERM', () => { void exitHandler() })
+      process.once('beforeExit', () => { void exitHandler() })
     },
-  }
-
-  /**
-   * Start rpx proxy
-   */
-  async function startRpx(port: number) {
-    if (!port) {
-      debug('No port provided, cannot start proxy')
-      return
-    }
-
-    try {
-      debug(`Starting RPX: ${domain} -> localhost:${port}`)
-
-      // Configure and start the proxy
-      const serverUrl = `localhost:${port}`
-
-      const config = {
-        from: serverUrl,
-        to: domain,
-        https: https ? httpsConfig({ to: domain }) : false,
-        cleanup: cleanupOpts ?? true,
-        cleanUrls,
-        verbose,
-      }
-
-      const colorUrl = (url: string) => colors.cyan(url.replace(/:(\d+)\//, (_, port) => `:${colors.bold(port)}/`))
-
-      await startProxies(config)
-
-      // Display the proxy URL information
-      const protocol = https ? 'https' : 'http'
-      const proxiedUrl = `${protocol}://${domain}/`
-
-      console.error(`\n  ${colors.green('➜')}  ${colors.bold('Local')}:   http://localhost:${port}`)
-      console.error(`  ${colors.green('➜')}  ${colors.bold('Proxied URL')}: ${colorUrl(proxiedUrl)}`)
-
-      if (https) {
-        console.error(`  ${colors.green('➜')}  ${colors.bold('SSL')}: ${colors.dim('TLS 1.2/1.3, HTTP/2')}`)
-      }
-    }
-    catch (error) {
-      console.error('Failed to start rpx:', error)
-      process.exit(1)
-    }
   }
 }
 
 async function checkInitialSudo(): Promise<boolean> {
   try {
-    await execAsync('sudo -n true')
+    await execFileAsync('sudo', ['-n', 'true'])
     return true
   }
   catch {
@@ -230,5 +286,6 @@ async function checkInitialSudo(): Promise<boolean> {
   }
 }
 
-export { RpxBunPlugin }
+export { resolvePluginHttps, RpxBunPlugin, sanitizeDomainLabel }
+export type { RpxPluginDeps, RpxPluginOptions } from './types'
 export default RpxBunPlugin

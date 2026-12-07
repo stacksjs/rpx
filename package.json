@@ -44,7 +44,7 @@
   ],
   "scripts": {
     "fresh": "bunx rimraf node_modules/ bun.lock && bun i",
-    "test": "bun test packages/rpx/test && bun test packages/vite-plugin/test",
+    "test": "bun test packages/rpx/test && bun test packages/vite-plugin/test && bun test packages/bun-plugin/test",
     "lint": "bunx --bun pickier .",
     "lint:fix": "bunx --bun pickier . --fix",
     "format": "bunx --bun pickier . --format",

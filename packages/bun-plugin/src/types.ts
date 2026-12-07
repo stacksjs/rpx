@@ -1,5 +1,9 @@
-import type { TlsConfig } from '@stacksjs/rpx'
-import type { ServeOptions } from 'bun'
+import type { CleanupOptions, ProxyOptions, TlsConfig } from '@stacksjs/rpx'
+
+export interface RpxPluginDeps {
+  startProxies?: (options?: ProxyOptions) => Promise<void>
+  cleanup?: (options?: CleanupOptions) => Promise<void>
+}
 
 export interface RpxPluginOptions {
   /**
@@ -16,13 +20,19 @@ export interface RpxPluginOptions {
   domain?: string
 
   /**
+   * Local upstream port to proxy when using `RpxBunPlugin` standalone.
+   * When using `serveWithRpx()`, the bound `Bun.serve` port is detected automatically.
+   */
+  port?: number
+
+  /**
    * SSL/TLS configuration
    * - true: uses default SSL config
    * - false: disables SSL
    * - object: custom SSL configuration
    * @default false
    */
-  https?: boolean | TlsConfig
+  https?: boolean | Partial<TlsConfig>
 
   /**
    * Cleanup options
@@ -46,26 +56,35 @@ export interface RpxPluginOptions {
   cleanUrls?: boolean
 
   /**
+   * Change the origin of the Host header to the target URL.
+   * @default false
+   */
+  changeOrigin?: boolean
+
+  /**
    * Enable verbose logging
    * @default false
    */
   verbose?: boolean
+
+  /** Optional dependency injection hooks (primarily for testing). */
+  _deps?: RpxPluginDeps
 }
 
 export interface ServeFunction {
-  (options?: ServeOptions): {
+  (options?: Record<string, unknown>): {
     start: (...args: unknown[]) => Promise<{ port: number }>
     stop: () => Promise<void>
   }
 }
 
 export interface PluginBuilder {
-  serve: ServeFunction
+  serve?: ServeFunction
 }
 
 export interface SudoCheckOptions {
   domain: string
-  https: boolean
+  https: boolean | Partial<TlsConfig>
   verbose?: boolean
 }
 
