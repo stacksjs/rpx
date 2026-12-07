@@ -21,29 +21,27 @@
  * })
  * Bun.serve({ fetch: req => guard(req) ?? handler(req, server) })
  */
-import { timingSafeEqual } from 'node:crypto'
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { matchesWildcard } from './host-match'
 
-/**
- * Compare a request-supplied secret against the expected value in constant time,
- * so the shared secret can't be recovered byte-by-byte via response timing. The
- * length check leaks only the secret's length (standard and acceptable); the
- * byte comparison itself is timing-safe.
- */
-function secretMatches(provided: string | null, expected: string): boolean {
-  if (provided == null)
-    return false
-  const a = Buffer.from(provided)
-  const b = Buffer.from(expected)
-  if (a.length !== b.length)
-    return false
-  return timingSafeEqual(a, b)
+const HMAC_KEY = randomBytes(32)
+
+function hmacDigest(value: string): Buffer {
+  return createHmac('sha256', HMAC_KEY).update(value, 'utf8').digest()
 }
 
-/** Lowercase and strip a single trailing dot so `Host: example.com.` ≡ `example.com`. */
+/** Lowercase, trim, and strip trailing dots so `Host: example.com.` ≡ `example.com`. */
 function normalizeHost(host: string): string {
-  return host.toLowerCase().replace(/\.$/, '')
+  return host.trim().toLowerCase().replace(/\.+$/, '')
 }
+
+/**
+ * Strict ACME http-01 challenge path matcher: single base64url token segment
+ * with no slashes, dots, or percent-encoding.
+ */
+const ACME_CHALLENGE_PREFIX = '/.well-known/acme-challenge/'
+const ACME_CHALLENGE_PATH_RE = /^\/\.well-known\/acme-challenge\/[A-Za-z0-9_-]{1,256}$/
+const TRAVERSAL_RE = /(?:^|\/)\.\.(?:\/|$)|%2e|%2f|%5c|\\/i
 
 export interface OriginGuardOptions {
   /** Header the CDN injects on the origin hop (case-insensitive), e.g. `x-origin-verify`. */
@@ -68,12 +66,18 @@ export interface OriginGuard {
   protects: (hostname: string) => boolean
 }
 
-const DEFAULT_EXEMPT = ['/.well-known/acme-challenge/']
+const DEFAULT_EXEMPT = [ACME_CHALLENGE_PREFIX]
 
 function hostnameOf(req: Request): string {
-  const hostHeader = req.headers.get('host')
-  if (hostHeader)
-    return normalizeHost(hostHeader.split(':')[0])
+  const hostHeader = req.headers.get('host')?.trim()
+  if (hostHeader) {
+    if (hostHeader.startsWith('[')) {
+      const end = hostHeader.indexOf(']')
+      return normalizeHost(end !== -1 ? hostHeader.slice(0, end + 1) : hostHeader)
+    }
+    const colon = hostHeader.indexOf(':')
+    return normalizeHost(colon === -1 ? hostHeader : hostHeader.slice(0, colon))
+  }
   try {
     return normalizeHost(new URL(req.url).hostname)
   }
@@ -82,15 +86,43 @@ function hostnameOf(req: Request): string {
   }
 }
 
+function rawPathnameOf(rawUrl: string): string {
+  const schemeEnd = rawUrl.indexOf('://')
+  const pathStart = schemeEnd === -1 ? rawUrl.indexOf('/') : rawUrl.indexOf('/', schemeEnd + 3)
+  if (pathStart === -1)
+    return '/'
+  const q = rawUrl.indexOf('?', pathStart)
+  return q === -1 ? rawUrl.slice(pathStart) : rawUrl.slice(pathStart, q)
+}
+
+function isExemptPath(req: Request, pathname: string, exemptPaths: string[]): boolean {
+  for (const prefix of exemptPaths) {
+    if (prefix === ACME_CHALLENGE_PREFIX) {
+      if ((req.method === 'GET' || req.method === 'HEAD') && ACME_CHALLENGE_PATH_RE.test(pathname))
+        return true
+      continue
+    }
+    if (pathname.startsWith(prefix) && !TRAVERSAL_RE.test(pathname))
+      return true
+  }
+  return false
+}
+
 export function createOriginGuard(options: OriginGuardOptions): OriginGuard {
-  const header = options.header.toLowerCase()
+  if (!options.value)
+    throw new Error('OriginGuard requires a non-empty value')
+  const header = options.header.trim().toLowerCase()
+  if (!header)
+    throw new Error('OriginGuard requires a non-empty header name')
+
+  const expectedDigest = hmacDigest(options.value)
   const exact = new Set<string>()
   const wildcards: string[] = []
   for (const h of options.hosts) {
     const host = normalizeHost(h)
     if (host.startsWith('*.'))
       wildcards.push(host)
-    else
+    else if (host)
       exact.add(host)
   }
   const exemptPaths = options.exemptPaths ?? DEFAULT_EXEMPT
@@ -107,17 +139,12 @@ export function createOriginGuard(options: OriginGuardOptions): OriginGuard {
     if (!protects(host))
       return undefined
 
-    let pathname = '/'
-    try {
-      pathname = new URL(req.url).pathname
-    }
-    catch {
-      // fall through with '/'
-    }
-    if (exemptPaths.some(p => pathname.startsWith(p)))
+    const pathname = rawPathnameOf(req.url)
+    if (isExemptPath(req, pathname, exemptPaths))
       return undefined
 
-    if (secretMatches(req.headers.get(header), options.value))
+    const provided = req.headers.get(header)
+    if (provided !== null && timingSafeEqual(hmacDigest(provided), expectedDigest))
       return undefined
 
     return new Response(forbidden, { status: 403, headers: { 'content-type': 'text/plain' } })

@@ -85,4 +85,21 @@ describe('createOriginGuard', () => {
     expect(sameLen.length).toBe(SECRET.length)
     expect(guard(req('https://stacksjs.com/', { host: 'stacksjs.com', 'x-origin-verify': sameLen }))?.status).toBe(403)
   })
+
+  it('rejects ACME percent-encoded traversal, sub-paths, and non-GET methods', () => {
+    const guard = createOriginGuard(opts)
+    expect(guard(req('http://origin.stacksjs.com/.well-known/acme-challenge/%2e%2e/%2e%2e/admin', { host: 'origin.stacksjs.com' }))?.status).toBe(403)
+    expect(guard(req('http://origin.stacksjs.com/.well-known/acme-challenge/a/b', { host: 'origin.stacksjs.com' }))?.status).toBe(403)
+    expect(guard(new Request('http://origin.stacksjs.com/.well-known/acme-challenge/tok', { method: 'POST', headers: { host: 'origin.stacksjs.com' } }))?.status).toBe(403)
+  })
+
+  it('rejects empty secret value to prevent fail-open misconfiguration', () => {
+    expect(() => createOriginGuard({ header: 'x-origin-verify', value: '', hosts: ['stacksjs.com'] })).toThrow()
+  })
+
+  it('handles bracketed IPv6 Host headers without truncating at the first colon', () => {
+    const guard = createOriginGuard({ header: 'x-origin-verify', value: SECRET, hosts: ['[::1]'] })
+    expect(guard(req('https://[::1]/', { host: '[::1]:443' }))?.status).toBe(403)
+    expect(guard(req('https://[::1]/', { host: '[::1]:443', 'x-origin-verify': SECRET }))).toBeUndefined()
+  })
 })
