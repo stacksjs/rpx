@@ -29,14 +29,27 @@ export const ACME_CHALLENGE_PREFIX = '/.well-known/acme-challenge/'
  * never rejects a real Let's Encrypt token, but refuses slashes, `..`, and other
  * traversal so a crafted request can't read outside the challenge directory.
  */
+/** Maximum ACME http-01 token length (RFC 8555 tokens are ~43 chars). */
+const MAX_ACME_TOKEN_LEN = 256
+/** Maximum key-authorization file size in bytes (token + thumbprint is ~87 bytes). */
+const MAX_ACME_FILE_BYTES = 4096
+
 export function readAcmeChallenge(webroot: string, pathname: string): string | null {
   if (!webroot || !pathname.startsWith(ACME_CHALLENGE_PREFIX))
     return null
   const token = pathname.slice(ACME_CHALLENGE_PREFIX.length)
-  if (!token || !/^[A-Za-z0-9_-]+$/.test(token))
+  if (!token || token.length > MAX_ACME_TOKEN_LEN || !/^[A-Za-z0-9_-]+$/.test(token))
     return null
   try {
-    return fs.readFileSync(path.join(webroot, token), 'utf8')
+    const filePath = path.join(webroot, token)
+    const stat = fs.lstatSync(filePath)
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_ACME_FILE_BYTES)
+      return null
+    const realRoot = fs.realpathSync(webroot)
+    const realFile = fs.realpathSync(filePath)
+    if (!realFile.startsWith(`${realRoot}${path.sep}`))
+      return null
+    return fs.readFileSync(realFile, 'utf8')
   }
   catch {
     return null

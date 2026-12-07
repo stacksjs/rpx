@@ -47,6 +47,26 @@ describe('readAcmeChallenge', () => {
       expect(readAcmeChallenge(webroot, '/.well-known/acme-challenge/missing')).toBeNull()
     })
   })
+
+  it('refuses symlinks, oversized token names, and oversized files', async () => {
+    await withWebroot(async (webroot) => {
+      const outside = path.join(os.tmpdir(), `rpx-acme-outside-${Date.now()}`)
+      await fsp.writeFile(outside, 'secret-outside')
+      try {
+        await fsp.symlink(outside, path.join(webroot, 'symtok'))
+        expect(readAcmeChallenge(webroot, '/.well-known/acme-challenge/symtok')).toBeNull()
+
+        const longToken = 'a'.repeat(300)
+        expect(readAcmeChallenge(webroot, `/.well-known/acme-challenge/${longToken}`)).toBeNull()
+
+        await fsp.writeFile(path.join(webroot, 'bigtok'), 'x'.repeat(8192))
+        expect(readAcmeChallenge(webroot, '/.well-known/acme-challenge/bigtok')).toBeNull()
+      }
+      finally {
+        await fsp.rm(outside, { force: true }).catch(() => {})
+      }
+    })
+  })
 })
 
 describe('handleHttpRedirect webroot ACME serving', () => {
