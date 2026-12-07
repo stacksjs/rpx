@@ -1,5 +1,5 @@
 import type { MultiProxyConfig, PathRewrite, ProxyConfigs, ProxyOption, ProxyOptions, SingleProxyConfig } from './types'
-import { execSync } from 'node:child_process'
+import { execFileSync, execSync } from 'node:child_process'
 import * as fs from 'node:fs/promises'
 import { Logger } from '@stacksjs/clarity'
 
@@ -64,31 +64,65 @@ export function authorizeSystemAccess(options: SystemAuthorizationOptions = {}):
   }
 }
 
+function isSudoAuthError(err: unknown): boolean {
+  const stderr = typeof err === 'object' && err !== null && 'stderr' in err
+    ? String((err as { stderr?: unknown }).stderr ?? '')
+    : ''
+  const msg = err instanceof Error ? err.message : String(err)
+  const combined = `${stderr}\n${msg}`.toLowerCase()
+  return combined.includes('a password is required')
+    || combined.includes('a terminal is required')
+    || combined.includes('no tty present')
+    || combined.includes('askpass')
+    || combined.includes('incorrect password')
+}
+
 /**
- * Execute a command with sudo, using SUDO_PASSWORD if available
+ * Execute an executable directly with sudo (no shell interpolation), feeding
+ * `SUDO_PASSWORD` over stdin when set rather than exposing it in argv.
  */
-export function execSudoSync(command: string): string {
+export function execSudoFileSync(file: string, args: string[], input?: string): string {
   if (isProcessElevated()) {
-    return execSync(command, { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] })
-  }
-
-  const sudoPassword = getSudoPassword()
-  const escaped = command.replace(/'/g, `'\\''`)
-
-  if (sudoPassword) {
-    return execSync(`echo '${sudoPassword}' | sudo -S sh -c '${escaped}' 2>/dev/null`, {
+    return execFileSync(file, args, {
       encoding: 'utf-8',
+      input,
       stdio: ['pipe', 'pipe', 'pipe'],
     })
   }
 
-  // Never block on an interactive password prompt — dev servers must start headlessly.
+  const sudoPassword = getSudoPassword()
+  if (sudoPassword) {
+    const stdinPayload = input !== undefined ? `${sudoPassword}\n${input}` : `${sudoPassword}\n`
+    return execFileSync('sudo', ['-S', '-p', '', '--', file, ...args], {
+      encoding: 'utf-8',
+      input: stdinPayload,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+  }
+
   try {
-    return execSync(`sudo -n sh -c '${escaped}'`, { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] })
+    return execFileSync('sudo', ['-n', '--', file, ...args], {
+      encoding: 'utf-8',
+      input,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
   }
-  catch {
-    throw new Error('sudo required but no cached credentials (set SUDO_PASSWORD in .env or run sudo -v)')
+  catch (err) {
+    if (isSudoAuthError(err))
+      throw new Error('sudo required but no cached credentials (set SUDO_PASSWORD in .env or run sudo -v)')
+    throw err
   }
+}
+
+/**
+ * Execute a shell command with sudo, feeding SUDO_PASSWORD over stdin when
+ * available (never interpolating it into shell argv).
+ */
+export function execSudoSync(command: string): string {
+  if (isProcessElevated()) {
+    return execFileSync('sh', ['-c', command], { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] })
+  }
+  return execSudoFileSync('sh', ['-c', command])
 }
 
 export function debugLog(category: string, message: string, verbose?: boolean): void {
