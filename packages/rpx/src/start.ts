@@ -16,6 +16,7 @@ import { runViaDaemon } from './daemon-runner'
 import { addHosts, checkHosts, removeHosts } from './hosts'
 import { checkExistingCertificates, cleanupCertificates, generateCertificate, httpsConfig, loadSSLConfig } from './https'
 import { resolveImgx } from './imgx'
+import { resolveScan } from './scan'
 import { createUpstreamPool, primaryUpstreamUrl, startHealthChecks, stopHealthChecks } from './load-balancer'
 import type { UpstreamPool } from './load-balancer'
 import { DefaultPortManager, findAvailablePort, isPortInUse } from './port-manager'
@@ -488,6 +489,7 @@ async function createProxyServer(
   originalFrom?: ProxyFrom,
   loadBalancer?: LoadBalancerConfig,
   imgx?: boolean | ImgxOptions,
+  scan?: boolean | import('./scan').ScanOptions,
 ): Promise<void> {
   debugLog('proxy', `Creating proxy server ${from} -> ${to} with cleanUrls: ${cleanUrls}`, verbose)
 
@@ -514,6 +516,7 @@ async function createProxyServer(
       cleanUrls: cleanUrls || false,
       changeOrigin: changeOrigin || false,
       imgx: resolveImgx(imgx),
+      scan: resolveScan(scan),
       basePath: '/',
       auth,
     } as ProxyRoute,
@@ -633,7 +636,7 @@ export async function setupProxy(options: ProxySetupOptions): Promise<void> {
       debugLog('setup', `Using standard ${targetPort === 443 ? 'HTTPS' : 'HTTP'} port ${targetPort} for ${to}`, verbose)
     }
 
-    await createProxyServer(from, to, finalPort, sourceUrl, ssl, vitePluginUsage, verbose, cleanUrls, changeOrigin, resolveAuth((options as { auth?: import('./types').BasicAuthConfig }).auth), originalFrom, options.loadBalancer, options.imgx)
+    await createProxyServer(from, to, finalPort, sourceUrl, ssl, vitePluginUsage, verbose, cleanUrls, changeOrigin, resolveAuth((options as { auth?: import('./types').BasicAuthConfig }).auth), originalFrom, options.loadBalancer, options.imgx, options.scan)
   }
   catch (err) {
     debugLog('setup', `Setup failed: ${err}`, verbose)
@@ -898,7 +901,7 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
   if (mergedOptions.viaDaemon) {
     const isMulti = 'proxies' in mergedOptions && Array.isArray(mergedOptions.proxies)
     const proxies = isMulti
-      ? (mergedOptions.proxies as Array<BaseProxyConfig & { cleanUrls?: boolean, changeOrigin?: boolean, imgx?: boolean | ImgxOptions }>)
+      ? (mergedOptions.proxies as Array<BaseProxyConfig & { cleanUrls?: boolean, changeOrigin?: boolean, imgx?: boolean | ImgxOptions, scan?: boolean | import('./scan').ScanOptions }>)
         .map(p => ({
           id: p.id,
           from: p.from,
@@ -907,6 +910,7 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
           cleanUrls: p.cleanUrls ?? mergedOptions.cleanUrls,
           changeOrigin: p.changeOrigin ?? mergedOptions.changeOrigin,
           imgx: p.imgx ?? mergedOptions.imgx,
+          scan: p.scan ?? mergedOptions.scan,
           pathRewrites: p.pathRewrites,
         }))
       : [{
@@ -917,6 +921,7 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
           cleanUrls: mergedOptions.cleanUrls,
           changeOrigin: mergedOptions.changeOrigin,
           imgx: mergedOptions.imgx,
+          scan: mergedOptions.scan,
           pathRewrites: mergedOptions.pathRewrites,
         }]
     await runViaDaemon({ proxies, verbose })
@@ -1098,6 +1103,7 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
         vitePluginUsage: mergedOptions.vitePluginUsage,
         changeOrigin: proxy.changeOrigin ?? mergedOptions.changeOrigin,
         imgx: proxy.imgx ?? mergedOptions.imgx,
+        scan: proxy.scan ?? mergedOptions.scan,
         verbose,
         _cachedSSLConfig: mergedOptions._cachedSSLConfig,
       } as ProxyOption))
@@ -1111,6 +1117,7 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
         start: ('start' in mergedOptions) ? mergedOptions.start : undefined,
         changeOrigin: mergedOptions.changeOrigin,
         imgx: mergedOptions.imgx,
+        scan: mergedOptions.scan,
         auth: 'auth' in mergedOptions ? mergedOptions.auth : undefined,
         verbose,
         _cachedSSLConfig: mergedOptions._cachedSSLConfig,
@@ -1374,6 +1381,7 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
           _cachedSSLConfig: mergedOptions._cachedSSLConfig,
           changeOrigin: option.changeOrigin || false,
           imgx: option.imgx,
+          scan: option.scan,
           loadBalancer: option.loadBalancer,
           auth: option.auth,
           path: option.path,
@@ -1417,6 +1425,7 @@ export async function collectRouteEntries(
 
     const auth = resolveAuth(option.auth)
     const imgx = resolveImgx(option.imgx)
+    const scan = resolveScan(option.scan)
 
     // Redirect route: answer with a Location (e.g. an alternate domain → its
     // canonical host). Takes precedence over proxy/static — no upstream needed.
@@ -1456,6 +1465,7 @@ export async function collectRouteEntries(
           cleanUrls,
           changeOrigin: option.changeOrigin || false,
           imgx,
+          scan,
           pathRewrites: option.pathRewrites,
           basePath,
           auth,

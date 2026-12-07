@@ -16,6 +16,7 @@
 import type { ServerWebSocket } from 'bun'
 import type { ResolvedAuth } from './auth'
 import type { ResolvedImgxOptions } from './imgx'
+import type { ResolvedScanOptions } from './scan'
 import type { UpstreamPool, UpstreamState } from './load-balancer'
 import type { ResolvedRedirect } from './redirect'
 import type { ResolvedStaticRoute } from './static-files'
@@ -25,6 +26,7 @@ import { applyImgxTransform } from './imgx'
 import { markFailure, markSuccess, selectUpstream } from './load-balancer'
 import { connectionOptions, FALLBACK, POOL_BUSY, proxyViaPool, TIMEOUT } from './proxy-pool'
 import { buildRedirectLocation } from './redirect'
+import { scanRequestBody } from './scan'
 import { serveStaticFile } from './static-files'
 import { debugLog, resolvePathRewrite } from './utils'
 
@@ -55,6 +57,12 @@ export interface ProxyRoute {
    * Applies to proxied and static responses alike.
    */
   imgx?: ResolvedImgxOptions
+  /**
+   * When set, inspect matching request bodies (default `multipart/form-data`
+   * and `application/octet-stream`) through `@zig-utils/anti-virus` or `zavd`
+   * before forwarding to the upstream.
+   */
+  scan?: ResolvedScanOptions
   /** When set, serve files from a local directory instead of proxying. */
   static?: ResolvedStaticRoute
   /** When set, answer with an HTTP redirect (Location) instead of proxying/serving. */
@@ -541,6 +549,20 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
     // pool declines what it doesn't handle (streaming uploads, Expect, upgrades)
     // via FALLBACK, and bodyless requests can retry through fetch() as a backstop.
     const hasBody = req.body != null && req.method !== 'GET' && req.method !== 'HEAD'
+
+    // Per-route request body malware scanning (Guardian P8.20): inspect before
+    // any bytes reach the upstream, returning 403/413/503 on rejection or
+    // forwarding the exact unmodified body bytes on a clean verdict.
+    let forwardBody: ReadableStream<Uint8Array> | null = req.body
+    let scannedBuffer: Uint8Array | undefined
+    if (route.scan && hasBody) {
+      const scanOutcome = await scanRequestBody(req, route.scan, verbose)
+      if (scanOutcome.action === 'reject')
+        return scanOutcome.response
+      forwardBody = scanOutcome.body
+      scannedBuffer = scanOutcome.buffered
+    }
+
     const pool = route.upstreamPool
     if (pool)
       upstream.activeConnections++
@@ -553,7 +575,7 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
         forwardedHost: hostname,
         clientIp,
         originOverride,
-        body: req.body,
+        body: forwardBody,
         signal: req.signal,
       })
       if (pool)
@@ -591,7 +613,7 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
           const res = await fetch(`http://${targetHost}${targetPath}${search}`, {
             method: req.method,
             headers,
-            body: req.body,
+            body: scannedBuffer ?? forwardBody,
             redirect: 'manual',
             // Forward the encoded wire body with its Content-Encoding header.
             // Bun otherwise decodes it here and the client tries to decode it again.

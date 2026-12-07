@@ -13,6 +13,7 @@ await Bun.build({
     'process.env.NODE_ENV': '"production"',
   },
   splitting: true,
+  external: ['@zig-utils/anti-virus'],
   plugins: [dts()],
 })
 
@@ -25,6 +26,7 @@ await Bun.build({
   define: {
     'process.env.NODE_ENV': '"production"',
   },
+  external: ['@zig-utils/anti-virus'],
   banner: '#!/usr/bin/env bun',
 })
 

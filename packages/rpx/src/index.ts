@@ -126,6 +126,30 @@ export type {
 } from './daemon'
 
 export { applyImgxTransform, hasImgxParams, parseImgxParams, resolveImgx } from './imgx'
+export {
+  createZavdSocketScanner,
+  DEFAULT_SCAN_CONTENT_TYPES,
+  DEFAULT_SCAN_MAX_BYTES,
+  extractMultipartBoundary,
+  getScanMetrics,
+  parseInstreamReply,
+  parseMultipartParts,
+  resetScanMetrics,
+  resolveScan,
+  scanRequestBody,
+  shouldInspectContentType,
+} from './scan'
+export type {
+  BodyScanner,
+  MultipartPart,
+  ResolvedScanOptions,
+  ScanMetrics,
+  ScanOptions,
+  ScanRequestOutcome,
+  ScanVerdict,
+  ScanVerdictKind,
+  StreamingScanSession,
+} from './scan'
 export type { ImgxTransform, ResolvedImgxOptions } from './imgx'
 
 export { createProxyFetchHandler, createProxyWebSocketHandler, stripBasePath } from './proxy-handler'

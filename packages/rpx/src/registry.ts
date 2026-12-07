@@ -52,6 +52,8 @@ export interface RegistryEntry {
   changeOrigin?: boolean
   /** Transform image responses from imgix-style query params — see {@link ImgxOptions}. */
   imgx?: boolean | ImgxOptions
+  /** Per-route request body malware scanning options. */
+  scan?: boolean | import('./scan').ScanOptions
   /** Serve a local directory for this route instead of proxying. */
   static?: string | StaticRouteConfig
   /** Optional HTTP Basic auth gate for this route. */
@@ -303,6 +305,7 @@ export function watchRegistry(
           cleanUrls: entry.cleanUrls,
           changeOrigin: entry.changeOrigin,
           imgx: entry.imgx,
+          scan: entry.scan,
           static: entry.static,
           loadBalancer: entry.loadBalancer,
         }))

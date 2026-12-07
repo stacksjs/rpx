@@ -453,6 +453,11 @@ export interface SharedProxyConfig {
    * Default: `false`. Overridable per proxy in multi-proxy configs.
    */
   imgx?: boolean | ImgxOptions
+  /**
+   * Per-route request body malware scanning via `@zig-utils/anti-virus` or a
+   * `zavd` socket. Default: `false`. Overridable per proxy in multi-proxy configs.
+   */
+  scan?: boolean | import('./scan').ScanOptions
   regenerateUntrustedCerts?: boolean // If true, will regenerate and re-trust certs that exist but are not trusted by the system.
   /**
    * Route every proxy through a single shared listener instead of binding a
@@ -546,7 +551,7 @@ export type SharedProxyOptions = Partial<SharedProxyConfig>
 export interface SingleProxyConfig extends BaseProxyConfig, SharedProxyConfig {}
 
 export interface MultiProxyConfig extends SharedProxyConfig {
-  proxies: Array<BaseProxyConfig & { cleanUrls: boolean, pathRewrites?: PathRewrite[], imgx?: boolean | ImgxOptions }>
+  proxies: Array<BaseProxyConfig & { cleanUrls: boolean, pathRewrites?: PathRewrite[], imgx?: boolean | ImgxOptions, scan?: boolean | import('./scan').ScanOptions }>
 }
 
 export type ProxyConfig = SingleProxyConfig
@@ -564,7 +569,7 @@ export type ProxyOptions = Partial<SingleProxyConfig> | Partial<MultiProxyConfig
  * single and multi shapes without falling back to `any`.
  */
 export type ResolvedProxyOptions = Partial<SingleProxyConfig> & {
-  proxies?: Array<BaseProxyConfig & { cleanUrls?: boolean, changeOrigin?: boolean, pathRewrites?: PathRewrite[], imgx?: boolean | ImgxOptions }>
+  proxies?: Array<BaseProxyConfig & { cleanUrls?: boolean, changeOrigin?: boolean, pathRewrites?: PathRewrite[], imgx?: boolean | ImgxOptions, scan?: boolean | import('./scan').ScanOptions }>
 }
 
 export interface SSLConfig {

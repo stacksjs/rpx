@@ -38,6 +38,7 @@ import { createUpstreamPool, primaryUpstreamUrl, resolveUpstreamUrls, startHealt
 import type { UpstreamPool } from './load-balancer'
 import { createProxyFetchHandler, createProxyWebSocketHandler } from './proxy-handler'
 import { resolveImgx } from './imgx'
+import { resolveScan } from './scan'
 import { readAcmeChallenge } from './acme-challenge'
 import { matchesWildcard, reactiveIssuanceAllowed } from './host-match'
 import { buildHostRoutes, matchHostList, matchHostRoute, normalizePathPrefix } from './host-routes'
@@ -283,6 +284,7 @@ export function entryToRoute(entry: RegistryEntry): ProxyRoute {
       static: resolveStaticRoute(entry.static, cleanUrls),
       cleanUrls,
       imgx: resolveImgx(entry.imgx),
+    scan: resolveScan(entry.scan),
       basePath,
       auth,
     }
@@ -312,6 +314,7 @@ export function entryToRoute(entry: RegistryEntry): ProxyRoute {
     cleanUrls,
     changeOrigin: entry.changeOrigin ?? false,
     imgx: resolveImgx(entry.imgx),
+    scan: resolveScan(entry.scan),
     pathRewrites: entry.pathRewrites,
     basePath,
     auth,

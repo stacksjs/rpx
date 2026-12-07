@@ -75,6 +75,14 @@
     "@stacksjs/tlsx": "^0.13.19",
     "ts-images": "^0.2.17"
   },
+  "peerDependencies": {
+    "@zig-utils/anti-virus": ">=0.1.0"
+  },
+  "peerDependenciesMeta": {
+    "@zig-utils/anti-virus": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "bunfig": "^0.15.6",
     "mitata": "^1.0.34",
