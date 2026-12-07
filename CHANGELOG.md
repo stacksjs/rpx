@@ -1,5 +1,20 @@
 # Changelog
 
+[Compare changes](https://github.com/stacksjs/rpx/compare/v0.11.65...v0.11.66)
+
+## ✨ Features
+
+- **rpx**: add per-route request body malware scanning ([bdd9290](https://github.com/stacksjs/rpx/commit/bdd9290)) _(by Chris <chrisbreuer93@gmail.com>)_ ([#2278](https://github.com/stacksjs/rpx/issues/2278))
+- **dataplane**: spool large and chunked bodies and scan uploads via @inspectFile ([3cbad17](https://github.com/stacksjs/rpx/commit/3cbad17)) _(by Chris <chrisbreuer93@gmail.com>)_ ([#2279](https://github.com/stacksjs/rpx/issues/2279))
+
+## 🔧 Chores
+
+- release v0.11.66 ([bab3981](https://github.com/stacksjs/rpx/commit/bab3981)) _(by Chris <chrisbreuer93@gmail.com>)_
+
+## Contributors
+
+- _Chris <chrisbreuer93@gmail.com>_
+
 [Compare changes](https://github.com/stacksjs/rpx/compare/v0.11.64...v0.11.65)
 
 ## 🐛 Bug Fixes
