@@ -1,18 +1,19 @@
 /* eslint-disable no-console */
+import type { AddressInfo } from 'node:net'
 import type { Plugin, ViteDevServer } from 'vite'
 import type { VitePluginRpxOptions } from './types'
-import { exec, spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import * as process from 'node:process'
 import { promisify } from 'node:util'
-import { checkExistingCertificates, checkHosts, cleanup, colors, portManager, startProxies } from '@stacksjs/rpx'
+import { checkExistingCertificates, checkHosts, cleanup, colors, startProxies } from '@stacksjs/rpx'
 import { SimplifiedVitePlugin } from './simplified-plugin'
-import { buildConfig } from './utils'
+import { buildConfig, isHostsFileWritable } from './utils'
 
-const execAsync = promisify(exec)
+const execFileAsync = promisify(execFile)
 
 async function checkInitialSudo(): Promise<boolean> {
   try {
-    await execAsync('sudo -n true')
+    await execFileAsync('sudo', ['-n', 'true'])
     return true
   }
   catch {
@@ -31,19 +32,11 @@ async function needsSudoAccess(options: VitePluginRpxOptions, domain: string): P
       }
     }
 
-    // Check if we need to modify hosts file
+    // Check if we need to modify hosts file without mutating /etc/hosts mtime
     if (!domain.includes('localhost') && !domain.includes('127.0.0.1')) {
       const hostsExist = await checkHosts([domain], options.verbose)
-      // Only need sudo if hosts don't exist and we don't have write permission
       if (!hostsExist[0]) {
-        try {
-          // Try to write a test file to check permissions
-          await execAsync('sudo -n touch /etc/hosts')
-          return false
-        }
-        catch {
-          return true
-        }
+        return !(await isHostsFileWritable())
       }
     }
 
@@ -148,9 +141,8 @@ export function VitePluginRpx(options: VitePluginRpxOptions): Plugin {
       if (resolvedConfig.command === 'build')
         return
 
-      // Disable HMR WebSocket server completely by default
-      // This is critical to stop the infinite port allocation loop
-      if (resolvedConfig.server) {
+      // Disable HMR WebSocket server by default unless enableHmr is opted in
+      if (!options.enableHmr && resolvedConfig.server) {
         debug('Disabling HMR WebSocket server in Vite to prevent port allocation loops')
         resolvedConfig.server.hmr = false
       }
@@ -182,7 +174,11 @@ export function VitePluginRpx(options: VitePluginRpxOptions): Plugin {
               stdio: 'inherit',
             })
 
-            sudo.on('exit', (code) => {
+            sudo.once('error', () => {
+              resolve(false)
+            })
+
+            sudo.once('exit', (code) => {
               resolve(code === 0)
             })
           })
@@ -190,8 +186,7 @@ export function VitePluginRpx(options: VitePluginRpxOptions): Plugin {
           console.log = origLog
 
           if (!gotSudoAccess) {
-            console.error('Failed to get sudo access. Please try again.')
-            process.exit(1)
+            throw new Error('Failed to get sudo access. Please try again.')
           }
         }
       }
@@ -247,12 +242,25 @@ export function VitePluginRpx(options: VitePluginRpxOptions): Plugin {
 
       const startProxy = async () => {
         try {
-          const host = typeof serverInstance?.config.server.host === 'boolean'
-            ? 'localhost'
-            : serverInstance?.config.server.host || 'localhost'
+          const bound = serverInstance?.httpServer?.address()
+          const configHost = typeof serverInstance?.config.server.host === 'string'
+            && serverInstance.config.server.host !== '0.0.0.0'
+            && serverInstance.config.server.host !== '::'
+            ? serverInstance.config.server.host
+            : 'localhost'
 
-          const port = serverInstance?.config.server.port || 5173
-          const serverUrl = `${host}:${port}`
+          let serverUrl: string
+          if (bound && typeof bound === 'object') {
+            const info = bound as AddressInfo
+            const addr = info.address && info.address !== '0.0.0.0' && info.address !== '::'
+              ? (info.address.includes(':') ? `[${info.address}]` : info.address)
+              : configHost
+            serverUrl = `${addr}:${info.port}`
+          }
+          else {
+            const port = serverInstance?.config.server.port || 5173
+            serverUrl = `${configHost}:${port}`
+          }
 
           const config = buildConfig(options, serverUrl)
           domains = [config.to]
@@ -267,7 +275,7 @@ export function VitePluginRpx(options: VitePluginRpxOptions): Plugin {
         }
         catch (error) {
           console.error('Failed to start reverse proxy:', error)
-          process.exit(1)
+          throw error
         }
       }
 

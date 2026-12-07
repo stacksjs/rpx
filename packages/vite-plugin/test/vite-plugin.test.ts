@@ -1,184 +1,156 @@
+import type { CleanupOptions, ProxyOptions } from '@stacksjs/rpx'
 import type { ViteDevServer } from 'vite'
+import { EventEmitter } from 'node:events'
 import { beforeEach, describe, expect, it, mock } from 'bun:test'
+import DefaultPlugin, { SimplifiedVitePlugin, VitePluginRpx } from '../src/index'
+import { buildConfig, getDefaultSSLConfig } from '../src/utils'
 
-// Mock the VitePluginRpx import
-function mockVitePluginRpx() {
-  return {
-    name: 'vite-plugin-local',
-    enforce: 'pre' as const,
-    apply: 'serve' as const,
-    configResolved: (config: any) => {
-      if (config.server.hmr === true) {
-        config.server.hmr = {
-          port: 20000 + Math.floor(Math.random() * 10000),
-        }
-      }
-    },
-    configureServer: async (server: any) => {
-      mockStartProxies({
-        to: 'test.localhost',
-        vitePluginUsage: true,
-      })
-
-      // Add signal handlers in a way we can test
-      processListeners.SIGINT.push(() => {
-        mockCleanup({ vitePluginUsage: true })
-      })
-
-      // Setup close handler
-      server.httpServer.once('close', () => {
-        mockCleanup({ vitePluginUsage: true })
-      })
-    },
-  }
-}
-
-// Mock dependencies
-const mockStartProxies = mock(async (_opts?: any) => {})
-const mockCleanup = mock(async (_opts?: any) => {})
-const mockCheckExistingCertificates = mock(async () => ({}))
-const mockCheckHosts = mock(async () => [true])
-
-// Mock process listeners
-type SignalHandler = () => void
-const processListeners: Record<string, SignalHandler[]> = {
-  SIGINT: [],
-  SIGTERM: [],
-}
-
-// Mock httpServer
-const mockHttpServer = {
-  close: mock(() => {}),
-  listening: true,
-  on: mock(() => {}),
-  once: mock((event: string, cb: (...args: any[]) => void) => {
-    if (event === 'listening') {
-      cb()
-    }
-  }),
-}
-
-// No `mock.module` here on purpose. Nothing in this file imports `@stacksjs/rpx`,
-// `node:process` or `../src` — the tests drive the locally defined
-// `mockVitePluginRpx()`, which closes over the mock fns directly — so the three
-// module mocks that used to live here were dead weight. They were not harmless:
-// `mock.module` is global and permanent (`mock.restore()` does not undo it), and
-// the `node:process` one spread `{ ...process }`, dropping every
-// EventEmitter.prototype method. That only stayed invisible because `bun run
-// test` runs this directory as its own process; a plain `bun test` at the repo
-// root puts it in with the rpx suite, where ten src modules import
-// `node:process` (#2270).
-
-describe('Vite Plugin RPX', () => {
-  let plugin: ReturnType<typeof mockVitePluginRpx>
-  let fakeServer: Partial<ViteDevServer>
-
-  beforeEach(() => {
-    // Clear all mocks
-    mockStartProxies.mockClear()
-    mockCleanup.mockClear()
-    mockCheckExistingCertificates.mockClear()
-    mockCheckHosts.mockClear()
-    mockHttpServer.close.mockClear()
-    mockHttpServer.once.mockClear()
-
-    // Clear listeners
-    Object.keys(processListeners).forEach((key) => {
-      processListeners[key] = []
-    })
-
-    // Get the plugin from our mock
-    plugin = mockVitePluginRpx()
-
-    // Create fake Vite server
-    fakeServer = {
-      httpServer: mockHttpServer as any,
-      printUrls: mock(() => {}),
-      config: {
-        server: {
-          host: 'localhost',
-          port: 5173,
-        },
-      } as any,
-      resolvedUrls: {
-        local: ['http://localhost:5173/'],
-        network: [],
+function createFakeViteServer(opts: { port?: number, host?: string | boolean, listening?: boolean } = {}) {
+  const emitter = new EventEmitter()
+  const port = opts.port ?? 5174
+  const httpServer = Object.assign(emitter, {
+    listening: opts.listening ?? true,
+    address: () => ({ address: '127.0.0.1', family: 'IPv4', port }),
+    close: mock((cb?: () => void) => {
+      cb?.()
+    }),
+  })
+  const printUrls = mock(() => {})
+  const server = {
+    httpServer,
+    printUrls,
+    config: {
+      server: {
+        host: opts.host ?? 'localhost',
+        port: 5173, // intentionally different from bound port to verify address() is preferred
       },
-    }
+    },
+    resolvedUrls: {
+      local: [`http://localhost:${port}/`],
+      network: [],
+    },
+  } as unknown as ViteDevServer
+  return { server, httpServer, printUrls }
+}
+
+describe('vite-plugin-rpx', () => {
+  const startedWith: ProxyOptions[] = []
+  const cleanedWith: CleanupOptions[] = []
+  const startProxiesMock = mock(async (opts?: ProxyOptions) => {
+    if (opts)
+      startedWith.push(opts)
+  })
+  const cleanupMock = mock(async (opts?: CleanupOptions) => {
+    if (opts)
+      cleanedWith.push(opts)
   })
 
-  it('should create the plugin with correct structure', () => {
-    expect(plugin).toBeDefined()
-    expect(plugin.name).toBe('vite-plugin-local')
+  beforeEach(() => {
+    startedWith.length = 0
+    cleanedWith.length = 0
+    startProxiesMock.mockClear()
+    cleanupMock.mockClear()
+  })
+
+  it('default-exports SimplifiedVitePlugin with the expected Vite hook shape', () => {
+    expect(DefaultPlugin).toBe(SimplifiedVitePlugin)
+    const plugin = SimplifiedVitePlugin({ domain: 'app.localhost' })
+    expect(plugin.name).toBe('vite-plugin-rpx')
     expect(plugin.enforce).toBe('pre')
     expect(plugin.apply).toBe('serve')
     expect(typeof plugin.configureServer).toBe('function')
+    expect(typeof plugin.configResolved).toBe('function')
+    expect(typeof plugin.closeBundle).toBe('function')
   })
 
-  it('should start proxies when server starts', async () => {
-    await plugin.configureServer(fakeServer as ViteDevServer)
+  it('builds a full SingleProxyConfig with defaults and forwards changeOrigin + regenerateUntrustedCerts', () => {
+    const cfg = buildConfig({
+      domain: 'my-app.localhost',
+      cleanUrls: true,
+      changeOrigin: true,
+      regenerateUntrustedCerts: true,
+      verbose: true,
+    }, '127.0.0.1:5174')
 
-    expect(mockStartProxies).toHaveBeenCalledTimes(1)
-    expect((mockStartProxies.mock.calls as any)[0][0]).toMatchObject({
-      to: 'test.localhost',
+    expect(cfg.from).toBe('127.0.0.1:5174')
+    expect(cfg.to).toBe('my-app.localhost')
+    expect(cfg.cleanUrls).toBe(true)
+    expect(cfg.changeOrigin).toBe(true)
+    expect(cfg.regenerateUntrustedCerts).toBe(true)
+    expect(cfg.vitePluginUsage).toBe(true)
+    expect(cfg.https).toBe(false)
+
+    // Missing domain falls back safely to rpx.localhost instead of undefined
+    expect(buildConfig({}).to).toBe('rpx.localhost')
+    expect(getDefaultSSLConfig().certPath).toContain('stacks.localhost.crt')
+  })
+
+  it('starts the reverse proxy using the actual bound httpServer port and cleans up on close', async () => {
+    const plugin = SimplifiedVitePlugin({
+      domain: 'demo.localhost',
+      https: false,
+      changeOrigin: true,
+      _deps: { startProxies: startProxiesMock, cleanup: cleanupMock },
+    })
+
+    const { server, httpServer } = createFakeViteServer({ port: 5179, listening: true })
+    await (plugin.configureServer as (s: ViteDevServer) => Promise<void>)(server)
+
+    expect(startProxiesMock).toHaveBeenCalledTimes(1)
+    expect(startedWith[0]).toMatchObject({
+      from: '127.0.0.1:5179',
+      to: 'demo.localhost',
+      changeOrigin: true,
+      vitePluginUsage: true,
+    })
+
+    // Closing the Vite httpServer triggers idempotent cleanup with vitePluginUsage: true
+    httpServer.emit('close')
+    await (plugin.closeBundle as () => Promise<void>)()
+    expect(cleanupMock).toHaveBeenCalledTimes(1)
+    expect(cleanedWith[0]).toMatchObject({
+      domains: ['demo.localhost'],
       vitePluginUsage: true,
     })
   })
 
-  it('should set up signal handlers', async () => {
-    await plugin.configureServer(fakeServer as ViteDevServer)
-
-    // Should register listeners
-    expect(processListeners.SIGINT.length).toBe(1)
-  })
-
-  it('should prevent registering multiple signal handlers', async () => {
-    // Add a pre-existing listener
-    processListeners.SIGINT.push(() => {})
-
-    await plugin.configureServer(fakeServer as ViteDevServer)
-
-    // Should still only have one listener (our test one)
-    expect(processListeners.SIGINT.length).toBe(2)
-  })
-
-  it('should clean up when server closes', async () => {
-    await plugin.configureServer(fakeServer as ViteDevServer)
-
-    // Get the close handler
-    const closeHandler = (mockHttpServer.once.mock.calls as any).find((call: any) => call[0] === 'close')?.[1]
-    expect(closeHandler).toBeDefined()
-
-    // Call the close handler
-    closeHandler?.()
-
-    // Should clean up with vitePluginUsage: true
-    expect(mockCleanup).toHaveBeenCalledTimes(1)
-    expect((mockCleanup.mock.calls as any)[0][0]).toMatchObject({
-      vitePluginUsage: true,
+  it('waits for httpServer listening event when not yet listening', async () => {
+    const plugin = SimplifiedVitePlugin({
+      domain: 'late.localhost',
+      _deps: { startProxies: startProxiesMock, cleanup: cleanupMock },
     })
+
+    const { server, httpServer } = createFakeViteServer({ port: 5188, listening: false })
+    await (plugin.configureServer as (s: ViteDevServer) => Promise<void>)(server)
+    expect(startProxiesMock).toHaveBeenCalledTimes(0)
+
+    httpServer.emit('listening')
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(startProxiesMock).toHaveBeenCalledTimes(1)
+    expect(startedWith[0]).toMatchObject({ from: '127.0.0.1:5188', to: 'late.localhost' })
   })
 
-  it('should handle SIGINT signal', async () => {
-    await plugin.configureServer(fakeServer as ViteDevServer)
-
-    // Trigger SIGINT
-    processListeners.SIGINT[0]()
-
-    // Should clean up
-    expect(mockCleanup).toHaveBeenCalledTimes(1)
-    expect((mockCleanup.mock.calls as any)[0][0]).toMatchObject({
-      vitePluginUsage: true,
+  it('does nothing when disabled', async () => {
+    const plugin = SimplifiedVitePlugin({
+      enabled: false,
+      domain: 'disabled.localhost',
+      _deps: { startProxies: startProxiesMock, cleanup: cleanupMock },
     })
+    const { server } = createFakeViteServer()
+    await (plugin.configureServer as (s: ViteDevServer) => Promise<void>)(server)
+    expect(startProxiesMock).toHaveBeenCalledTimes(0)
   })
 
-  it('should configure HMR with random high port to prevent conflicts', () => {
-    const config = { server: { hmr: true as boolean | Record<string, any> } }
+  it('respects enableHmr in both SimplifiedVitePlugin and legacy VitePluginRpx', () => {
+    const simplified = SimplifiedVitePlugin({ enableHmr: false })
+    const cfg1 = { command: 'serve', server: { hmr: true as boolean | Record<string, unknown> } }
+    ;(simplified.configResolved as (c: any) => void)(cfg1)
+    expect(typeof cfg1.server.hmr).toBe('object')
+    expect((cfg1.server.hmr as { port: number }).port).toBeGreaterThanOrEqual(20000)
 
-    plugin.configResolved(config as any)
-
-    expect(config.server.hmr).toBeTypeOf('object')
-    expect(typeof (config.server.hmr as any).port).toBe('number')
-    expect((config.server.hmr as any).port).toBeGreaterThan(20000)
+    const legacyKeepHmr = VitePluginRpx({ domain: 'hmr.localhost', enableHmr: true })
+    const cfg2 = { command: 'serve', server: { hmr: true as boolean | Record<string, unknown> } }
+    ;(legacyKeepHmr.configResolved as (c: any) => void)(cfg2)
+    expect(cfg2.server.hmr).toBe(true)
   })
 })
