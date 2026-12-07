@@ -9,6 +9,8 @@ pub fn build(b: *std.Build) void {
     // the WAF engine and inspect each request through its C connector ABI. Left
     // unset the dataplane builds as a plain proxy with no zig-waf dependency.
     const waf_root = b.option([]const u8, "waf", "Path to a built zig-waf checkout to link the WAF engine");
+    // Optional explicit liblmdb.a path when linking -Dwaf (defaults to zig-waf's pantry build).
+    const lmdb_lib = b.option([]const u8, "lmdb", "Optional path to liblmdb.a when building with -Dwaf");
     // Optional TLS termination: point -Dtls at a zig-tls checkout (pure Zig).
     // Left unset the dataplane is plaintext-only.
     const tls_root = b.option([]const u8, "tls", "Path to a zig-tls checkout for TLS termination");
@@ -34,7 +36,7 @@ pub fn build(b: *std.Build) void {
 
     // The WAF hook is a module resolved to the real engine (with libc + linked
     // static libraries) or the no-op stand-in, depending on -Dwaf.
-    const waf_hook = wafHookModule(b, target, optimize, http, body_spool, waf_root);
+    const waf_hook = wafHookModule(b, target, optimize, http, body_spool, waf_root, lmdb_lib);
     const tls_hook = tlsHookModule(b, target, optimize, tls_root);
 
     const exe_module = b.createModule(.{
@@ -47,13 +49,14 @@ pub fn build(b: *std.Build) void {
     exe_module.addImport("body_spool", body_spool);
     exe_module.addImport("waf_hook", waf_hook);
     exe_module.addImport("tls_hook", tls_hook);
-    if (waf_root != null) exe_module.link_libc = true;
+    if (waf_root != null or tls_root != null) exe_module.link_libc = true;
 
     const exe = b.addExecutable(.{ .name = "rpx-dataplane", .root_module = exe_module });
     b.installArtifact(exe);
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
+    run_cmd.addPassthruArgs();
     const run_step = b.step("run", "Run the rpx dataplane");
     run_step.dependOn(&run_cmd.step);
 
@@ -70,7 +73,7 @@ pub fn build(b: *std.Build) void {
     test_module.addOptions("build_options", test_options);
     test_module.addImport("http", http);
     test_module.addImport("body_spool", body_spool);
-    test_module.addImport("waf_hook", wafHookModule(b, target, optimize, http, body_spool, null));
+    test_module.addImport("waf_hook", wafHookModule(b, target, optimize, http, body_spool, null, null));
     test_module.addImport("tls_hook", tlsHookModule(b, target, optimize, null));
     const tests = b.addTest(.{ .root_module = test_module });
     const run_tests = b.addRunArtifact(tests);
@@ -96,6 +99,7 @@ fn wafHookModule(
     http: *std.Build.Module,
     body_spool: *std.Build.Module,
     waf_root: ?[]const u8,
+    lmdb_lib: ?[]const u8,
 ) *std.Build.Module {
     const root = waf_root orelse {
         const module = b.createModule(.{
@@ -126,7 +130,11 @@ fn wafHookModule(
     module.addImport("body_spool", body_spool);
     module.addImport("waf_c", waf_c);
     module.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ root, "zig-out", "lib", "libzig-waf.a" }) });
-    module.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ root, "pantry", "openldap.org", "liblmdb", "v0.9.35", "lib", "liblmdb.a" }) });
+    if (lmdb_lib) |custom_lmdb| {
+        module.addObjectFile(.{ .cwd_relative = custom_lmdb });
+    } else {
+        module.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ root, "pantry", "openldap.org", "liblmdb", "v0.9.35", "lib", "liblmdb.a" }) });
+    }
     return module;
 }
 
@@ -174,7 +182,7 @@ fn tlsHookModule(
 fn addTlsCryptoAsm(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget, root: []const u8) void {
     const arch = target.result.cpu.arch;
     const os = target.result.os.tag;
-    if ((os != .macos and os != .linux)) return;
+    if (os != .macos and os != .linux) return;
     const suffix = if (os == .macos) "apple" else "linux";
     if (arch == .aarch64) {
         module.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ root, "src", "crypto", "aarch64", "include" }) });

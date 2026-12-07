@@ -1,8 +1,9 @@
 # rpx dataplane
 
 A native reverse-proxy **hot path** in Zig, meant to sit *behind* rpx's existing
-TypeScript control plane. **Status: builds and runs on Zig 0.17-dev; a
-transparent TCP proxy validated end-to-end (origin → dataplane → client).**
+TypeScript control plane. **Status: builds and runs on Zig 0.17-dev with
+transparent TCP proxying, optional HTTP/1.1 + `zig-waf` inspection (`-Dwaf`),
+bounded body spooling + upload scanning, and optional `zig-tls` termination (`-Dtls`).**
 
 ## Why
 
@@ -49,14 +50,17 @@ per direction, multiplexed cooperatively by the `Io` backend.
 `Stream.Writer.sendFile`), so bytes move through a 64 KB userspace buffer with a
 write-through (unbuffered) writer to avoid a second copy.
 
-```
-rpx-dataplane <listenPort> <upstreamHost> <upstreamPort> [bindHost]
+```text
+rpx-dataplane <listenPort> <upstreamHost> <upstreamPort> [bindHost] [rulesPath] [flags]
 ```
 
 `bindHost` defaults to `0.0.0.0` (front every interface); pass `127.0.0.1` to
 restrict to loopback. `upstreamHost` is an IP literal — the control plane owns
-DNS. No HTTP parsing yet: it's a TCP pump, the right *upper bound* for the
-single-upstream benchmark. Host routing + `X-Forwarded-*` add parsing on top.
+DNS. Without `-Dwaf` it runs as a zero-overhead TCP pump; with `-Dwaf` it parses
+HTTP/1.1 requests and responses, strips client-spoofed forwarding headers, and
+inspects every keep-alive exchange through `zig-waf`. Supported flags:
+`--max-body-bytes <N>`, `--spool-dir <dir>`, `--over-limit <reject|stream>`,
+`--max-connections <N>`, and (with `-Dtls`) `--tls-cert <abs.pem> --tls-key <abs.pem>`.
 
 ## Build & run
 
@@ -107,12 +111,15 @@ rules), replacing the response with `403` on an enforced intervention. Larger, c
 - Ambiguous `Transfer-Encoding` + `Content-Length` or close-framed request bodies are refused with `400 Bad Request`.
 - Bodies exceeding `--max-body-bytes` are refused with `413 Payload Too Large` by default (`--over-limit reject`, overridable per site with `--over-limit stream`).
 - `@inspectFile` is registered through `zig_waf_register_operator` (with a default upload-scanning ruleset in `rules/guardian-uploads.conf`), streaming spooled uploads in `64 KiB` overlap windows and tracking atomic `spooled_requests`, `spooled_bytes`, `scanned_uploads`, `infected_refused`, `over_limit_refused`, and `chunked_decoded` metrics.
+
 **Every** request on a keep-alive connection is inspected (each gets a fresh WAF
-transaction), so follow-up requests cannot bypass the WAF; a message we cannot
-delimit (chunked, close-framed, oversize, or an `Upgrade`/WebSocket tunnel)
-falls back to a transparent pump for the remainder. The real client address is
-passed to the engine (`REMOTE_ADDR`/`REMOTE_PORT`, so `@ipMatch`/RBL rules work)
-and `X-Forwarded-For`/`-Proto` are added to the forwarded request.
+transaction), so follow-up requests cannot bypass the WAF; large or chunked
+responses are stream-delimited upstream→client so follow-up requests remain
+inspected, and only verified `101 Switching Protocols` upgrades transition to a
+bidirectional tunnel. The real client address (IPv4, canonical IPv6, and unmapped
+IPv4-mapped IPv6) is passed to the engine (`REMOTE_ADDR`/`REMOTE_PORT`, so
+`@ipMatch`/RBL rules work) and `X-Forwarded-For`/`-Proto` are set on the
+forwarded request.
 
 ## TLS termination
 
@@ -128,8 +135,9 @@ zig build -Dwaf=/path/to/zig-waf -Dtls=/path/to/zig-tls -Doptimize=ReleaseFast
 ```
 
 Now `<https://…?q=attack>` is decrypted, blocked with `403`, and never reaches the
-origin. Without `-Dtls` the dataplane is plaintext-only (no TLS dependency).
-IPv6 clients currently fall back to a placeholder `REMOTE_ADDR`.
+origin. Without `-Dtls` the dataplane is plaintext-only (no TLS dependency) and
+passing `--tls-cert`/`--tls-key` fails loudly. Both IPv4 and canonical IPv6 peer
+addresses are reported in `REMOTE_ADDR`.
 
 ## Roadmap
 
@@ -143,5 +151,5 @@ IPv6 clients currently fall back to a placeholder `REMOTE_ADDR`.
 ## Status
 
 - ✅ Builds on Zig 0.17-dev (`std.Io`); unit tests pass.
-- ✅ Runtime-validated as a transparent TCP proxy (origin → dataplane → client).
-- ⏳ Not yet benchmarked against nginx; no HTTP parsing, TLS, or WAF hook yet.
+- ✅ Runtime-validated TCP proxy, HTTP/1.1 framing, bounded body spooling, optional `-Dwaf` inspection, and optional `-Dtls` termination.
+- ⏳ Benchmarks vs. nginx and live `SIGHUP` config reload remain on the roadmap.
