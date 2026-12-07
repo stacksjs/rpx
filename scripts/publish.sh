@@ -1,50 +1,53 @@
 #!/bin/bash
 
-# Exit on error
-set -e
+set -euo pipefail
 
-# Enable debug if needed
-# set -x
+printf 'Publishing all packages in dependency order...\n'
 
-printf 'Publishing all packages...\n'
-
-for dir in packages/*/ ; do
-  if [[ -d "$dir" ]]; then
-    package_name=$(basename "$dir")
-    package_json="$dir/package.json"
-
-    echo "----------------------------------------"
-    echo "Processing $package_name..."
-
-    # Check if package is private using Bun
-    if command -v bun >/dev/null 2>&1; then
-      is_private=$(bun --eval "try { const pkg = JSON.parse(require('fs').readFileSync('$package_json', 'utf8')); console.log(pkg.private === true ? 'true' : 'false'); } catch(e) { console.log('false'); }")
-      # Then try jq as a fallback
-    elif command -v jq >/dev/null 2>&1; then
-      is_private=$(jq -r '.private // false' "$package_json")
-      # Finally fall back to grep
-    else
-      private_check=$(grep -E '"private":\s*true' "$package_json" || echo "")
-      if [[ -n "$private_check" ]]; then
-        is_private="true"
-      else
-        is_private="false"
-      fi
-    fi
-
-    echo "Package $package_name private status: $is_private"
-
-    if [[ "$is_private" = "true" ]]; then
-      echo "Skipping $package_name (private package)"
-    else
-      echo "Publishing $package_name..."
-      cd "$dir" || exit 1
-      bun publish --access public
-      cd - > /dev/null || exit 1  # Suppress the directory change message
-    fi
-
-    echo "----------------------------------------"
+# Core package must be published before plugins that depend on @stacksjs/rpx.
+PACKAGE_DIRS=()
+if [[ -d "packages/rpx" ]]; then
+  PACKAGE_DIRS+=("packages/rpx")
+fi
+for dir in packages/*/; do
+  dir="${dir%/}"
+  if [[ -d "$dir" && "$dir" != "packages/rpx" ]]; then
+    PACKAGE_DIRS+=("$dir")
   fi
+done
+
+for dir in "${PACKAGE_DIRS[@]}"; do
+  package_name=$(basename "$dir")
+  package_json="$dir/package.json"
+
+  if [[ ! -f "$package_json" ]]; then
+    echo "Skipping $package_name (no package.json)"
+    continue
+  fi
+
+  echo "----------------------------------------"
+  echo "Processing $package_name..."
+
+  # Check if package is private (fail closed on parse errors; pass path via argv)
+  if command -v bun >/dev/null 2>&1; then
+    is_private=$(bun -e 'const fs = require("node:fs"); const pkg = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); console.log(pkg.private === true ? "true" : "false");' "$package_json")
+  elif command -v jq >/dev/null 2>&1; then
+    is_private=$(jq -e -r 'if .private == true then "true" else "false" end' "$package_json")
+  else
+    echo "Error: bun or jq is required to safely inspect $package_json" >&2
+    exit 1
+  fi
+
+  echo "Package $package_name private status: $is_private"
+
+  if [[ "$is_private" = "true" ]]; then
+    echo "Skipping $package_name (private package)"
+  else
+    echo "Publishing $package_name..."
+    (cd "$dir" && bun publish --access public)
+  fi
+
+  echo "----------------------------------------"
 done
 
 echo "All packages published successfully!"

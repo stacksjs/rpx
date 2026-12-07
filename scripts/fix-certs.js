@@ -2,14 +2,15 @@
 
 /**
  * RPX Certificate Trust Helper
- * This script automates the process of trusting certificates for the RPX tool.
+ * This script automates the process of trusting RPX Root CA certificates.
  * Run with: bun scripts/fix-certs.js
  */
 
-import { execSync } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import process from 'node:process'
 
 // Colors for terminal output
 const colors = {
@@ -23,7 +24,7 @@ const colors = {
 }
 
 console.log(`${colors.blue}${colors.bold}===== RPX Certificate Trust Helper =====${colors.reset}`)
-console.log(`${colors.cyan}This utility will help you trust the RPX development certificates${colors.reset}`)
+console.log(`${colors.cyan}This utility will help you trust the RPX development Root CA certificates${colors.reset}`)
 
 // Find SSL directory and certificates
 const sslDir = path.join(os.homedir(), '.stacks', 'ssl')
@@ -39,8 +40,8 @@ const files = fs.readdirSync(sslDir)
 const caCerts = files.filter(file => file.endsWith('.ca.crt'))
 const serverCerts = files.filter(file => file.endsWith('.crt') && !file.endsWith('.ca.crt'))
 
-if (caCerts.length === 0 && serverCerts.length === 0) {
-  console.error(`${colors.red}No certificates found in ${sslDir}${colors.reset}`)
+if (caCerts.length === 0) {
+  console.error(`${colors.red}No Root CA certificates (*.ca.crt) found in ${sslDir}${colors.reset}`)
   console.error(`${colors.yellow}Please run 'rpx start' first to generate certificates${colors.reset}`)
   process.exit(1)
 }
@@ -48,111 +49,72 @@ if (caCerts.length === 0 && serverCerts.length === 0) {
 console.log(`${colors.green}Found these certificates:${colors.reset}`)
 console.log(`${colors.blue}CA Certificates:${colors.reset}`)
 caCerts.forEach(cert => console.log(`- ${colors.green}${cert}${colors.reset}`))
-console.log(`${colors.blue}Server Certificates:${colors.reset}`)
-serverCerts.forEach(cert => console.log(`- ${colors.green}${cert}${colors.reset}`))
+if (serverCerts.length > 0) {
+  console.log(`${colors.blue}Server Certificates (trusted automatically via their CA):${colors.reset}`)
+  serverCerts.forEach(cert => console.log(`- ${colors.green}${cert}${colors.reset}`))
+}
 
-// Trust certificates based on platform
+// Trust ONLY Root CA certificates based on platform (leaf server certs inherit trust)
 const platform = os.platform()
-console.log(`\n${colors.blue}${colors.bold}Trusting certificates on ${platform}...${colors.reset}`)
+console.log(`\n${colors.blue}${colors.bold}Trusting CA certificates on ${platform}...${colors.reset}`)
 
 try {
   if (platform === 'darwin') {
-    // macOS
+    const loginKeychain = path.join(os.homedir(), 'Library', 'Keychains', 'login.keychain-db')
     console.log(`${colors.yellow}This may prompt for your password...${colors.reset}`)
 
-    // Trust CA certificates
     for (const cert of caCerts) {
       const certPath = path.join(sslDir, cert)
       console.log(`${colors.blue}Trusting CA certificate: ${cert}${colors.reset}`)
 
       try {
-        // Add to system keychain (requires sudo)
-        execSync(`sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "${certPath}"`, { stdio: 'inherit' })
-
-        // Also add to login keychain (doesn't require sudo)
-        execSync(`security add-trusted-cert -d -r trustRoot -k ~/Library/Keychains/login.keychain-db "${certPath}"`)
-
+        execFileSync('sudo', ['security', 'add-trusted-cert', '-d', '-r', 'trustRoot', '-k', '/Library/Keychains/System.keychain', certPath], { stdio: 'inherit' })
+        execFileSync('security', ['add-trusted-cert', '-d', '-r', 'trustRoot', '-k', loginKeychain, certPath], { stdio: 'inherit' })
         console.log(`${colors.green}Successfully trusted CA certificate: ${cert}${colors.reset}`)
       }
       catch (error) {
         console.error(`${colors.red}Failed to trust CA certificate: ${cert}${colors.reset}`)
-        console.error(error.message)
-      }
-    }
-
-    // Trust server certificates in login keychain
-    for (const cert of serverCerts) {
-      const certPath = path.join(sslDir, cert)
-      console.log(`${colors.blue}Trusting server certificate: ${cert}${colors.reset}`)
-
-      try {
-        execSync(`security add-trusted-cert -d -r trustRoot -k ~/Library/Keychains/login.keychain-db "${certPath}"`)
-        console.log(`${colors.green}Successfully trusted server certificate: ${cert}${colors.reset}`)
-      }
-      catch (error) {
-        console.error(`${colors.red}Failed to trust server certificate: ${cert}${colors.reset}`)
+        console.error(error instanceof Error ? error.message : String(error))
       }
     }
   }
   else if (platform === 'linux') {
-    // Linux
     console.log(`${colors.yellow}This may prompt for your password...${colors.reset}`)
 
-    // Create a directory for our certificates
     const certDir = '/usr/local/share/ca-certificates/rpx'
-    execSync(`sudo mkdir -p "${certDir}"`)
+    execFileSync('sudo', ['mkdir', '-p', certDir], { stdio: 'inherit' })
 
-    // Copy all certificates
-    for (const cert of [...caCerts, ...serverCerts]) {
+    for (const cert of caCerts) {
       const certPath = path.join(sslDir, cert)
-      console.log(`${colors.blue}Installing certificate: ${cert}${colors.reset}`)
-      execSync(`sudo cp "${certPath}" "${certDir}/"`, { stdio: 'inherit' })
+      console.log(`${colors.blue}Installing CA certificate: ${cert}${colors.reset}`)
+      execFileSync('sudo', ['cp', certPath, path.join(certDir, cert)], { stdio: 'inherit' })
     }
 
-    // Update CA certificates
     console.log(`${colors.blue}Updating CA certificates...${colors.reset}`)
-    execSync('sudo update-ca-certificates', { stdio: 'inherit' })
-
-    console.log(`${colors.green}Successfully installed certificates${colors.reset}`)
+    execFileSync('sudo', ['update-ca-certificates'], { stdio: 'inherit' })
+    console.log(`${colors.green}Successfully installed CA certificates${colors.reset}`)
   }
   else if (platform === 'win32') {
-    // Windows
     console.log(`${colors.yellow}This requires administrator privileges...${colors.reset}`)
 
     for (const cert of caCerts) {
       const certPath = path.join(sslDir, cert)
       console.log(`${colors.blue}Trusting CA certificate: ${cert}${colors.reset}`)
 
-      // Create a PowerShell script
-      const psScript = `
-$cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2("${certPath.replace(/\\/g, '\\\\')}")
-$store = New-Object System.Security.Cryptography.X509Certificates.X509Store("ROOT", "LocalMachine")
-$store.Open("ReadWrite")
-$store.Add($cert)
-$store.Close()
-Write-Host "Certificate trusted successfully!"
-`
-
-      const psPath = path.join(os.tmpdir(), 'rpx-trust.ps1')
-      fs.writeFileSync(psPath, psScript)
-
       try {
-        execSync(`powershell -ExecutionPolicy Bypass -File "${psPath}"`, { stdio: 'inherit' })
+        // Use certutil directly with argv array — no temporary PowerShell script or string interpolation.
+        execFileSync('certutil', ['-addstore', '-f', 'ROOT', certPath], { stdio: 'inherit' })
         console.log(`${colors.green}Successfully trusted CA certificate: ${cert}${colors.reset}`)
       }
       catch (error) {
         console.error(`${colors.red}Failed to trust CA certificate: ${cert}${colors.reset}`)
-        console.error(error.message)
+        console.error(error instanceof Error ? error.message : String(error))
       }
-
-      // Clean up
-      try { fs.unlinkSync(psPath) }
-      catch (e) { /* ignore */ }
     }
   }
   else {
     console.log(`${colors.red}Automatic certificate trust is not supported on ${platform}${colors.reset}`)
-    console.log(`${colors.yellow}Please manually trust the certificates in ${sslDir}${colors.reset}`)
+    console.log(`${colors.yellow}Please manually trust the CA certificates in ${sslDir}${colors.reset}`)
   }
 
   console.log(`\n${colors.blue}${colors.bold}===== Browser Instructions =====${colors.reset}`)
@@ -164,6 +126,6 @@ Write-Host "Certificate trusted successfully!"
   console.log(`\n${colors.green}${colors.bold}Certificate trust process completed!${colors.reset}`)
 }
 catch (error) {
-  console.error(`${colors.red}Error: ${error.message}${colors.reset}`)
+  console.error(`${colors.red}Error: ${error instanceof Error ? error.message : String(error)}${colors.reset}`)
   process.exit(1)
 }
