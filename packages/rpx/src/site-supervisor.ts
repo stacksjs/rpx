@@ -27,7 +27,8 @@
 import type { ResolvedSite, SiteResolver } from './site-resolver'
 import type { RegistryEntry } from './registry'
 import type { PathRewrite } from './types'
-import { closeSync, openSync, readFileSync } from 'node:fs'
+import { Buffer } from 'node:buffer'
+import { closeSync, fchownSync, fstatSync, openSync, readSync } from 'node:fs'
 import * as fsp from 'node:fs/promises'
 import { spawn } from 'node:child_process'
 import { homedir } from 'node:os'
@@ -152,6 +153,10 @@ export class SiteSupervisor {
   private readonly removeEntry: (id: string, dir?: string, verbose?: boolean) => Promise<void>
 
   private readonly sites = new Map<string, SiteState>()
+  /** Single-flight deduplication so concurrent requests for a cold host never spawn duplicate processes. */
+  private readonly starting = new Map<string, Promise<SiteState>>()
+  /** Ports currently reserved by starting or running sites (prevents concurrent pickPort collisions). */
+  private readonly reservedPorts = new Set<number>()
   private readonly reaper: ReturnType<typeof setInterval>
   private stopped = false
 
@@ -180,38 +185,94 @@ export class SiteSupervisor {
   }
 
   /**
+   * Record live traffic to a supervised host so the idle reaper does not stop
+   * an actively-used site after `idleTimeoutMs`.
+   */
+  touch(host: string): void {
+    const state = this.sites.get(host.toLowerCase())
+    if (state)
+      state.lastAccess = this.now()
+  }
+
+  /**
    * Entry point for the daemon's no-route fallback. Resolves the host to a site,
    * boots it on first hit, and returns the current status (never blocks for the
    * full boot — the splash polls). `{ kind: 'unknown' }` means "not an on-demand
    * host" (fall through to 404).
+   *
+   * When `request` is supplied and carries browser Fetch Metadata headers,
+   * cross-site non-navigation subresource requests (e.g. `<img src="https://app.test">`)
+   * are refused from cold-booting local dev commands.
    */
-  async onRequest(host: string): Promise<SiteRequestStatus> {
+  async onRequest(host: string, request?: Request): Promise<SiteRequestStatus> {
     if (this.stopped)
       return { kind: 'unknown' }
 
-    let state = this.sites.get(host)
+    const normalizedHost = host.toLowerCase()
+    let state = this.sites.get(normalizedHost)
 
     // A failed site retries on the next request once the restart delay elapses,
     // so a browser refresh is all it takes to try again after fixing the cause.
     if (state && state.status === 'failed' && this.now() - state.failedAt >= this.restartDelayMs) {
-      this.sites.delete(host)
+      this.releaseSitePorts(state)
+      this.sites.delete(normalizedHost)
       state = undefined
     }
 
     if (!state) {
-      const site = this.resolver.resolve(host)
-      if (!site)
-        return { kind: 'unknown' }
-      state = await this.start(site)
+      // Join any in-flight startup for this host before spawning a new process.
+      const inFlight = this.starting.get(normalizedHost)
+      if (inFlight) {
+        state = await inFlight
+      }
+      else {
+        if (request && isCrossSiteSubresource(request))
+          return { kind: 'unknown' }
+
+        const site = this.resolver.resolve(normalizedHost)
+        if (!site)
+          return { kind: 'unknown' }
+
+        const bootPromise = this.start(site)
+        this.starting.set(normalizedHost, bootPromise)
+        try {
+          state = await bootPromise
+        }
+        finally {
+          if (this.starting.get(normalizedHost) === bootPromise)
+            this.starting.delete(normalizedHost)
+        }
+      }
     }
 
     state.lastAccess = this.now()
 
     if (state.status === 'ready')
-      return { kind: 'ready', host }
+      return { kind: 'ready', host: normalizedHost }
     if (state.status === 'failed')
-      return { kind: 'failed', host, error: state.error ?? 'failed to start', logTail: this.readLogTail(state) }
-    return { kind: 'starting', host, sinceMs: this.now() - state.startedAt, source: state.site.source, logTail: this.readLogTail(state, 16) }
+      return { kind: 'failed', host: normalizedHost, error: state.error ?? 'failed to start', logTail: this.readLogTail(state) }
+    return { kind: 'starting', host: normalizedHost, sinceMs: this.now() - state.startedAt, source: state.site.source, logTail: this.readLogTail(state, 16) }
+  }
+
+  /** Pick a port that is neither bound on the OS nor reserved by another supervised site. */
+  private async allocatePort(preferred: number): Promise<number> {
+    let candidate = Math.min(Math.max(Math.trunc(preferred), 1), 65535)
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const picked = await this.pickPort(candidate)
+      if (!this.reservedPorts.has(picked)) {
+        this.reservedPorts.add(picked)
+        return picked
+      }
+      candidate = picked + 1
+      if (candidate > 65535)
+        break
+    }
+    throw new Error(`Unable to reserve a unique available port starting from ${preferred}`)
+  }
+
+  private releaseSitePorts(state: SiteState): void {
+    for (const port of state.ports.values())
+      this.reservedPorts.delete(port)
   }
 
   /** Boot a site: pick ports, spawn the command, and kick off the readiness loop. */
@@ -226,11 +287,33 @@ export class SiteSupervisor {
     const ports = new Map<string, number>()
     if (!site.selfRegisters) {
       // Distinct free port per env name; routes that share an env share a port.
-      for (const route of site.routes) {
-        if (ports.has(route.portEnv))
-          continue
-        const port = await this.pickPort(route.defaultPort ?? 3000)
-        ports.set(route.portEnv, port)
+      try {
+        for (const route of site.routes) {
+          if (ports.has(route.portEnv))
+            continue
+          const port = await this.allocatePort(route.defaultPort ?? 3000)
+          ports.set(route.portEnv, port)
+        }
+      }
+      catch (err) {
+        for (const port of ports.values())
+          this.reservedPorts.delete(port)
+        const state: SiteState = {
+          site,
+          status: 'failed',
+          handle: null,
+          ports: new Map(),
+          routeIds: [],
+          startedAt: this.now(),
+          lastAccess: this.now(),
+          failedAt: this.now(),
+          error: `failed to allocate port: ${(err as Error).message}`,
+          logPath: path.join(this.rpxDir, 'sites', `${site.id}.log`),
+          exited: true,
+          ready: Promise.resolve(),
+        }
+        this.sites.set(site.host, state)
+        return state
       }
     }
 
@@ -247,6 +330,11 @@ export class SiteSupervisor {
       startError = `failed to spawn: ${(err as Error).message}`
     }
 
+    if (startError) {
+      for (const port of ports.values())
+        this.reservedPorts.delete(port)
+    }
+
     const state: SiteState = {
       site,
       status: startError ? 'failed' : 'starting',
@@ -258,7 +346,7 @@ export class SiteSupervisor {
       failedAt: startError ? this.now() : 0,
       error: startError,
       logPath,
-      exited: false,
+      exited: Boolean(startError),
       ready: Promise.resolve(),
     }
     this.sites.set(site.host, state)
@@ -286,6 +374,7 @@ export class SiteSupervisor {
    */
   private async onProcessExit(state: SiteState, code: number | null): Promise<void> {
     state.exited = true
+    this.releaseSitePorts(state)
     if (this.stopped || this.sites.get(state.site.host) !== state)
       return
     if (state.status === 'ready') {
@@ -309,12 +398,15 @@ export class SiteSupervisor {
       : await this.makeGateProbe(site, state.ports)
 
     while (this.now() < deadline && !this.stopped) {
-      // `onProcessExit` fails/clears the state if the process died; stop probing.
-      if (state.status !== 'starting' || state.exited)
+      // `onProcessExit` or `stop()` clears/fails the state; stop probing.
+      if (state.status !== 'starting' || state.exited || this.sites.get(site.host) !== state)
         return
       if (await ready()) {
+        // Re-check ownership before publishing so a stopped site never leaves a zombie entry.
+        if (this.stopped || state.status !== 'starting' || state.exited || this.sites.get(site.host) !== state)
+          return
         await this.publishRoutes(state)
-        if (state.status === 'starting') {
+        if (!this.stopped && state.status === 'starting' && !state.exited && this.sites.get(site.host) === state) {
           state.status = 'ready'
           log.success(`rpx: ${site.host} ready`)
         }
@@ -328,7 +420,7 @@ export class SiteSupervisor {
     // there logged "did not become ready within 120s" for every site that was
     // still booting, on every shutdown — a failure that never happened, and a
     // second teardown on top of the one `stop()` is already running.
-    if (this.stopped)
+    if (this.stopped || this.sites.get(site.host) !== state)
       return
 
     if (state.status === 'starting')
@@ -408,6 +500,7 @@ export class SiteSupervisor {
     state.status = 'failed'
     state.error = error
     state.failedAt = this.now()
+    this.releaseSitePorts(state)
     log.warn(`rpx: site ${state.site.host} failed — ${error}`)
     // Tear the process down so a retry starts clean.
     void this.killProcess(state)
@@ -420,6 +513,10 @@ export class SiteSupervisor {
       if (typeof v === 'string')
         env[k] = v
     }
+    if (process.env.SUDO_USER && typeof process.getuid === 'function' && process.getuid() === 0) {
+      env.USER = process.env.SUDO_USER
+      env.LOGNAME = process.env.SUDO_USER
+    }
     Object.assign(env, site.env)
     for (const [name, port] of ports)
       env[name] = String(port)
@@ -428,28 +525,49 @@ export class SiteSupervisor {
     return env
   }
 
+  /** Read at most the trailing 16 KiB of the site log to avoid blocking on large logs. */
   private readLogTail(state: SiteState, lines = 40): string {
+    const MAX_TAIL_BYTES = 16 * 1024
+    let fd: number | null = null
     try {
-      const text = readFileSync(state.logPath, 'utf8')
+      fd = openSync(state.logPath, 'r')
+      const size = fstatSync(fd).size
+      if (size === 0)
+        return ''
+      const readLen = Math.min(size, MAX_TAIL_BYTES)
+      const startOffset = size - readLen
+      const buf = Buffer.allocUnsafe(readLen)
+      const bytesRead = readSync(fd, buf, 0, readLen, startOffset)
+      const text = buf.toString('utf8', 0, bytesRead)
       return text.split('\n').slice(-lines).join('\n').trim()
     }
     catch {
       return ''
     }
+    finally {
+      if (fd !== null) {
+        try {
+          closeSync(fd)
+        }
+        catch { /* ignore */ }
+      }
+    }
   }
 
   /** Stop one site: remove its published routes, then kill its process group. */
   async stop(host: string): Promise<void> {
-    const state = this.sites.get(host)
+    const normalizedHost = host.toLowerCase()
+    const state = this.sites.get(normalizedHost)
     if (!state)
       return
-    this.sites.delete(host)
+    this.sites.delete(normalizedHost)
+    this.releaseSitePorts(state)
     // Deregister the route first so the daemon stops handing traffic to a process
     // we're about to kill (a stale route → connection-refused → 502 window).
     for (const id of state.routeIds)
       await this.removeEntry(id, this.registryDir, this.verbose).catch(() => {})
     await this.killProcess(state)
-    log.info(`rpx: stopped ${host}`)
+    log.info(`rpx: stopped ${normalizedHost}`)
   }
 
   private async killProcess(state: SiteState): Promise<void> {
@@ -543,15 +661,41 @@ async function defaultReadinessProbe(port: number): Promise<boolean> {
 }
 
 /**
+ * Reject cross-site non-navigation browser requests (e.g. `<img>`/`fetch` from
+ * an arbitrary website targeting `https://app.localhost`) from cold-booting
+ * local project commands. Top-level navigations and non-browser clients (no
+ * `Sec-Fetch-*` headers) are allowed.
+ */
+function isCrossSiteSubresource(request: Request): boolean {
+  const fetchSite = request.headers.get('sec-fetch-site')?.toLowerCase()
+  if (fetchSite !== 'cross-site')
+    return false
+  const fetchMode = request.headers.get('sec-fetch-mode')?.toLowerCase()
+  return fetchMode !== 'navigate'
+}
+
+/**
  * Default launcher: spawn the dev command via a shell in its own process group,
  * append output to the per-site log. When the daemon runs as root (it self-elevated
  * to bind :443), drop to the invoking user (`SUDO_UID`/`SUDO_GID`) so the dev
- * server's files aren't created root-owned.
+ * server's files aren't created root-owned — and refuse spawning as root without
+ * a drop target unless explicitly opted in via `RPX_ALLOW_ROOT_SITES=1`.
  */
 function makeDefaultLauncher(verbose: boolean): SiteLauncher {
   const drop = privilegeDrop()
   return ({ command, cwd, env, logPath }) => {
-    const fd = openSync(logPath, 'a')
+    const isRoot = process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() === 0
+    if (isRoot && !drop && process.env.RPX_ALLOW_ROOT_SITES !== '1') {
+      throw new Error('refusing to spawn on-demand site as root without SUDO_UID/SUDO_GID (set RPX_ALLOW_ROOT_SITES=1 to override)')
+    }
+
+    const fd = openSync(logPath, 'a', 0o640)
+    if (drop) {
+      try {
+        fchownSync(fd, drop.uid, drop.gid)
+      }
+      catch { /* best-effort ownership drop on log file */ }
+    }
     try {
       const child = spawn('sh', ['-c', command], {
         cwd,

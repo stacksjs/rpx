@@ -319,6 +319,94 @@ describe('SiteSupervisor', () => {
       warnSpy.mockRestore()
     }
   })
+
+  it('deduplicates concurrent cold-start requests (single-flight boot)', async () => {
+    await mkdir()
+    let launches = 0
+    const proc = fakeProc(777)
+    const sup = new SiteSupervisor({
+      resolver: resolverFor(stacksSite()),
+      rpxDir,
+      registryDir: rpxDir,
+      launcher: () => {
+        launches++
+        return proc.handle
+      },
+      pickPort: async (preferred) => {
+        await new Promise(resolve => setTimeout(resolve, 25))
+        return preferred
+      },
+      probePort: async () => false,
+      pollIntervalMs: 50,
+    })
+    supervisors.push(sup)
+
+    const [a, b, c] = await Promise.all([
+      sup.onRequest('myapp.localhost'),
+      sup.onRequest('myapp.localhost'),
+      sup.onRequest('myapp.localhost'),
+    ])
+    expect(launches).toBe(1)
+    expect(a.kind).toBe('starting')
+    expect(b.kind).toBe('starting')
+    expect(c.kind).toBe('starting')
+  })
+
+  it('refreshes lastAccess via touch() so active sites are not reaped', async () => {
+    await mkdir()
+    let now = 1_000
+    const proc = fakeProc(888)
+    let routable = false
+    const sup = new SiteSupervisor({
+      resolver: resolverFor(stacksSite({ idleTimeoutMs: 100 })),
+      rpxDir,
+      registryDir: rpxDir,
+      launcher: () => proc.handle,
+      pickPort: async preferred => preferred,
+      probePort: async () => true,
+      isHostRoutable: () => routable,
+      writeEntry: async () => { routable = true },
+      removeEntry: async () => {},
+      now: () => now,
+      pollIntervalMs: 5,
+      reapIntervalMs: 15,
+    })
+    supervisors.push(sup)
+
+    await sup.onRequest('myapp.localhost')
+    await waitFor(async () => (await sup.onRequest('myapp.localhost')).kind === 'ready')
+
+    now += 80
+    sup.touch('myapp.localhost')
+    now += 80
+    await new Promise(resolve => setTimeout(resolve, 40))
+    // Still alive because touch() reset the idle clock at t=1080 (idle only 80ms < 100ms).
+    expect(proc.signals).toEqual([])
+  })
+
+  it('blocks cross-site non-navigation subresources from cold-booting a site', async () => {
+    await mkdir()
+    let launches = 0
+    const sup = new SiteSupervisor({
+      resolver: resolverFor(stacksSite()),
+      rpxDir,
+      registryDir: rpxDir,
+      launcher: () => {
+        launches++
+        return fakeProc(999).handle
+      },
+      pickPort: async preferred => preferred,
+      probePort: async () => false,
+    })
+    supervisors.push(sup)
+
+    const subresource = new Request('https://myapp.localhost/pixel.png', {
+      headers: { 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'no-cors' },
+    })
+    const res = await sup.onRequest('myapp.localhost', subresource)
+    expect(res.kind).toBe('unknown')
+    expect(launches).toBe(0)
+  })
 })
 
 async function waitFor(pred: () => boolean | Promise<boolean>, timeoutMs = 1000): Promise<void> {

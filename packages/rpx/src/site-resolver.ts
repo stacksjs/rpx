@@ -167,9 +167,12 @@ function hostOnly(host: string): string {
   return (colon === -1 ? host : host.slice(0, colon)).toLowerCase()
 }
 
-/** A registry-safe id derived from a host (`a.localhost` → `a.localhost`). */
+/** A registry-safe id derived from a host (`a.localhost` → `a.localhost`), capped at 128 chars. */
 export function siteIdForHost(host: string): string {
-  return host.replace(/[^a-z0-9._-]/gi, '-').replace(/^[-.]+|[-.]+$/g, '') || 'site'
+  const sanitized = host.replace(/[^a-z0-9._-]/gi, '-').replace(/^[-.]+|[-.]+$/g, '')
+  if (!sanitized)
+    return 'site'
+  return sanitized.length > 128 ? sanitized.slice(0, 128).replace(/[-.]+$/, '') || 'site' : sanitized
 }
 
 /**
@@ -190,6 +193,72 @@ export function projectNameFromHost(host: string, tlds: string[]): string | null
   return null
 }
 
+function sanitizeManifest(raw: unknown): SiteManifest | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+    return null
+  const obj = raw as Record<string, unknown>
+  const out: SiteManifest = {}
+
+  if (obj.command !== undefined) {
+    if (typeof obj.command !== 'string' || obj.command.trim().length === 0)
+      return null
+    out.command = obj.command
+  }
+
+  if (obj.env !== undefined) {
+    if (!obj.env || typeof obj.env !== 'object' || Array.isArray(obj.env))
+      return null
+    const env: Record<string, string> = {}
+    for (const [k, v] of Object.entries(obj.env as Record<string, unknown>)) {
+      if (typeof v !== 'string')
+        return null
+      env[k] = v
+    }
+    out.env = env
+  }
+
+  if (obj.selfRegisters !== undefined) {
+    if (typeof obj.selfRegisters !== 'boolean')
+      return null
+    out.selfRegisters = obj.selfRegisters
+  }
+
+  if (obj.urlEnv !== undefined) {
+    if (!Array.isArray(obj.urlEnv) || !obj.urlEnv.every(x => typeof x === 'string'))
+      return null
+    out.urlEnv = obj.urlEnv
+  }
+
+  if (obj.routes !== undefined) {
+    if (!Array.isArray(obj.routes))
+      return null
+    const routes: SiteRouteTemplate[] = []
+    for (const item of obj.routes) {
+      if (!item || typeof item !== 'object' || Array.isArray(item))
+        return null
+      const r = item as Record<string, unknown>
+      if (typeof r.path !== 'string' || typeof r.portEnv !== 'string' || r.portEnv.length === 0)
+        return null
+      if (r.defaultPort !== undefined && (typeof r.defaultPort !== 'number' || !Number.isInteger(r.defaultPort) || r.defaultPort < 1 || r.defaultPort > 65535))
+        return null
+      if (r.stripPrefix !== undefined && typeof r.stripPrefix !== 'boolean')
+        return null
+      if (r.readyGate !== undefined && typeof r.readyGate !== 'boolean')
+        return null
+      routes.push({
+        path: r.path,
+        portEnv: r.portEnv,
+        defaultPort: r.defaultPort as number | undefined,
+        stripPrefix: r.stripPrefix as boolean | undefined,
+        readyGate: r.readyGate as boolean | undefined,
+      })
+    }
+    out.routes = routes
+  }
+
+  return out
+}
+
 /**
  * Read a per-project {@link SiteManifest} so users can define the dev startup
  * manually. Checked sources, in order: a `rpx.site.json` file in the project,
@@ -200,9 +269,9 @@ export function readSiteManifest(dir: string, deps: ResolverProbes): SiteManifes
   const fileRaw = deps.readText(join(dir, 'rpx.site.json'))
   if (fileRaw) {
     try {
-      const parsed = JSON.parse(fileRaw)
-      if (parsed && typeof parsed === 'object')
-        return parsed as SiteManifest
+      const sanitized = sanitizeManifest(JSON.parse(fileRaw))
+      if (sanitized)
+        return sanitized
     }
     catch {
       // fall through to the package.json key
@@ -211,9 +280,10 @@ export function readSiteManifest(dir: string, deps: ResolverProbes): SiteManifes
   const pkgRaw = deps.readText(join(dir, 'package.json'))
   if (pkgRaw) {
     try {
-      const pkg = JSON.parse(pkgRaw) as { rpx?: SiteManifest }
-      if (pkg.rpx && typeof pkg.rpx === 'object')
-        return pkg.rpx
+      const pkg = JSON.parse(pkgRaw) as { rpx?: unknown }
+      const sanitized = sanitizeManifest(pkg?.rpx)
+      if (sanitized)
+        return sanitized
     }
     catch {
       // malformed package.json — treated as no manifest
@@ -310,14 +380,16 @@ export function createSiteResolver(config: OnDemandSitesConfig, deps: SiteResolv
   }
   const detect = deps.detect ?? detectProjectPreset
   const home = deps.homeDir ?? homedir()
-  const tlds = config.tlds ?? DEFAULT_TLDS
+  const tlds = (config.tlds ?? DEFAULT_TLDS)
+    .map(t => t.trim().replace(/^\.+/, '').toLowerCase())
+    .filter(Boolean)
   const roots = (config.roots ?? DEFAULT_ROOTS).map(r => expandHome(r, home))
   const defaultIdle = config.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS
 
-  // Explicit sites keyed by `to` for fast exact/wildcard lookup.
+  // Explicit sites keyed by lowercase `to` for case-insensitive exact/wildcard lookup.
   const explicit = new Map<string, SiteConfig>()
   for (const site of config.sites ?? [])
-    explicit.set(site.to, site)
+    explicit.set(site.to.toLowerCase(), site)
 
   const idleFor = (site: SiteConfig): number => site.idleTimeoutMs ?? defaultIdle
 
@@ -328,11 +400,12 @@ export function createSiteResolver(config: OnDemandSitesConfig, deps: SiteResolv
     const dir = isAbsolute(site.dir) ? site.dir : expandHome(site.dir, home)
     const selfRegisters = site.selfRegisters ?? false
     let routes = site.routes ?? []
+    let preset: SitePreset | null = null
     if (!selfRegisters && routes.length === 0) {
-      const preset = detect(dir, probes)
+      preset = detect(dir, probes)
       routes = preset?.routes ?? [{ path: '/', portEnv: 'PORT', defaultPort: 3000, readyGate: true }]
     }
-    const env = withUrlEnv({ ...(site.env ?? {}) }, undefined, host)
+    const env = withUrlEnv({ ...(site.env ?? {}) }, preset?.urlEnv, host)
     return {
       host,
       id: siteIdForHost(host),

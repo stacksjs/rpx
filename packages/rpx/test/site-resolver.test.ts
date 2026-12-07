@@ -222,6 +222,32 @@ describe('createSiteResolver — explicit sites', () => {
     const resolver = createSiteResolver(config, { ...fakeProbes(), homeDir: HOME })
     expect(resolver.resolve('x.localhost')?.idleTimeoutMs).toBe(99)
   })
+
+  it('matches uppercase explicit site hosts and normalizes leading-dot TLDs', () => {
+    const config: OnDemandSitesConfig = {
+      enabled: true,
+      tlds: ['.TEST'],
+      roots: ['~/Code'],
+      sites: [{ to: 'Admin.Example.TEST', dir: '/srv/admin', command: 'bun run dev', selfRegisters: true }],
+    }
+    const probes = fakeProbes({
+      dirs: ['/home/dev/Code/blog'],
+      files: { '/home/dev/Code/blog/package.json': JSON.stringify({ scripts: { dev: 'vite' } }) },
+    })
+    const resolver = createSiteResolver(config, { ...probes, homeDir: HOME })
+    expect(resolver.resolve('admin.example.test')?.dir).toBe('/srv/admin')
+    expect(resolver.resolve('blog.test')?.dir).toBe('/home/dev/Code/blog')
+  })
+
+  it('caps siteIdForHost at 128 characters and ignores malformed manifests', () => {
+    const longHost = `${'a'.repeat(160)}.localhost`
+    expect(siteIdForHost(longHost).length).toBeLessThanOrEqual(128)
+    const probes = fakeProbes({
+      dirs: ['/p'],
+      files: { '/p/rpx.site.json': JSON.stringify({ command: 123, routes: 'bad' }) },
+    })
+    expect(detectProjectPreset('/p', probes)).toBeNull()
+  })
 })
 
 describe('listDiscoverableSites', () => {
