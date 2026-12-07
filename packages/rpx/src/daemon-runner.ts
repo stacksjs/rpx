@@ -10,7 +10,7 @@
  *
  * The daemon's PID-GC reaps anything we miss if this process dies `kill -9`.
  */
-import type { ImgxOptions, LoadBalancerConfig, PathRewrite, ProxyFrom, StaticRouteConfig } from './types'
+import type { BasicAuthConfig, ImgxOptions, LoadBalancerConfig, PathRewrite, ProxyFrom, StaticRouteConfig } from './types'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import * as process from 'node:process'
@@ -38,6 +38,10 @@ export interface DaemonRunnerProxy {
   changeOrigin?: boolean
   /** Transform image responses from imgix-style query params — see {@link ImgxOptions}. */
   imgx?: boolean | ImgxOptions
+  /** Per-route request body malware scanning options. */
+  scan?: boolean | import('./scan').ScanOptions
+  /** Optional HTTP Basic auth gate for this route. */
+  auth?: BasicAuthConfig
   pathRewrites?: PathRewrite[]
   /** Serve a local directory for this route instead of proxying. */
   static?: string | StaticRouteConfig
@@ -121,6 +125,8 @@ export async function runViaDaemon(opts: DaemonRunnerOptions): Promise<void> {
       cleanUrls: p.cleanUrls,
       changeOrigin: p.changeOrigin,
       imgx: p.imgx,
+      scan: p.scan,
+      auth: p.auth,
       pathRewrites: p.pathRewrites,
       static: p.static,
       loadBalancer: p.loadBalancer,
@@ -138,7 +144,9 @@ export async function runViaDaemon(opts: DaemonRunnerOptions): Promise<void> {
   for (const p of resolved) {
     const target = p.static
       ? `static ${typeof p.static === 'string' ? p.static : p.static.dir}`
-      : p.from
+      : Array.isArray(p.from)
+        ? p.from.map(u => (typeof u === 'string' ? u : u.url)).join(', ')
+        : p.from
     log.success(`https://${p.to}  →  ${target}`)
   }
   log.info(`(via rpx daemon pid=${result.pid}; \`rpx daemon:status\` to inspect)`)
