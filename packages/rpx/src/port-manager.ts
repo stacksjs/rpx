@@ -14,11 +14,12 @@ export function isPortInUse(port: number, hostname: string, verbose?: boolean): 
   return new Promise((resolve) => {
     const server = net.createServer()
 
-    // Add a timeout to ensure we don't hang indefinitely
     const timeout = setTimeout(() => {
       debugLog('port', `Checking port ${port} timed out, assuming it's in use`, verbose)
-      server.close()
-      resolve(true)
+      if (server.listening)
+        server.close(() => resolve(true))
+      else
+        resolve(true)
     }, 3000) // 3 second timeout
 
     server.once('error', (err: NodeJS.ErrnoException) => {
@@ -37,9 +38,12 @@ export function isPortInUse(port: number, hostname: string, verbose?: boolean): 
     server.once('listening', () => {
       clearTimeout(timeout)
       debugLog('port', `Port ${port} is available`, verbose)
-      server.close()
-      resolve(false)
+      // Wait for the probe socket to close before resolving so callers can bind
+      // the port immediately without racing into EADDRINUSE.
+      server.close(() => resolve(false))
     })
+
+    server.unref()
 
     try {
       server.listen(port, hostname)
@@ -62,10 +66,10 @@ export async function findAvailablePort(
   maxAttempts = 50,
 ): Promise<number> {
   debugLog('port', `Finding available port starting from ${startPort} (max attempts: ${maxAttempts})`, verbose)
-  let port = startPort
+  let port = Math.min(Math.max(Math.trunc(startPort), 1), MAX_PORT)
   let attempts = 0
 
-  while (attempts < maxAttempts) {
+  while (attempts < maxAttempts && port <= MAX_PORT) {
     attempts++
     const isInUse = await isPortInUse(port, hostname, verbose)
 
@@ -166,13 +170,15 @@ export function isPortClaimable(
         return
       settled = true
       clearTimeout(timer)
-      // Closing a server that never bound emits ERR_SERVER_NOT_RUNNING, and the
-      // persistent error handler below is what keeps that (or a late bind error)
-      // from reaching the process as an unhandled 'error' event.
-      if (server.listening)
-        server.close()
       debugLog('port', `Port ${port} ${claimable ? 'can be claimed' : 'cannot be claimed'}: ${reason}`, verbose)
-      resolve(claimable)
+      // Wait for the probe listener to close before resolving so the caller can
+      // bind the verified port immediately without hitting EADDRINUSE.
+      if (server.listening) {
+        server.close(() => resolve(claimable))
+      }
+      else {
+        resolve(claimable)
+      }
     }
 
     server.on('error', (err: NodeJS.ErrnoException) => finish(false, `bind failed (${err.code ?? err.message})`))
@@ -240,14 +246,26 @@ export class DefaultPortManager implements PortManager {
         continue
       }
 
-      if (await isPortInUse(port, this.hostname, this.verbose))
-        continue
+      // Reserve synchronously before awaiting async probes so concurrent callers
+      // never claim the same candidate port.
+      this.usedPorts.add(port)
+      try {
+        if (await isPortInUse(port, this.hostname, this.verbose)) {
+          this.usedPorts.delete(port)
+          continue
+        }
 
-      if (verifyClaim && !(await isPortClaimable(port, this.hostname, 3000, this.verbose)))
-        continue
+        if (verifyClaim && !(await isPortClaimable(port, this.hostname, 3000, this.verbose))) {
+          this.usedPorts.delete(port)
+          continue
+        }
+      }
+      catch (err) {
+        this.usedPorts.delete(port)
+        throw err
+      }
 
       debugLog('port', `Reserved port ${port} (scan started at ${first})`, this.verbose)
-      this.usedPorts.add(port)
       return port
     }
 

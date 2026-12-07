@@ -592,7 +592,8 @@ export interface ProxySetupOptions extends Omit<ProxyOption, 'from'> {
 
 export interface PortManager {
   usedPorts: Set<number>
-  getNextAvailablePort: (startPort: number) => Promise<number>
+  getNextAvailablePort: (startPort: number, verifyClaim?: boolean) => Promise<number>
+  releasePort?: (port: number) => void
 }
 
 export type { TlsConfig, TlsOption }
