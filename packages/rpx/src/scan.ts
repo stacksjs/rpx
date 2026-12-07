@@ -197,23 +197,34 @@ export interface MultipartPart {
   body: Uint8Array
 }
 
+const MAX_ZAVD_REPLY_BYTES = 4096
+
 export function extractMultipartBoundary(contentTypeHeader: string): string | null {
-  const match = /;\s*boundary=(?:"([^"]+)"|([^\s;]+))/i.exec(contentTypeHeader)
-  if (!match)
+  const matches = [...contentTypeHeader.matchAll(/;\s*boundary=(?:"([^"]+)"|([^\s;]+))/gi)]
+  if (matches.length !== 1)
     return null
+  const match = matches[0]!
   return (match[1] ?? match[2] ?? '').trim() || null
 }
 
 function indexOfBytes(haystack: Uint8Array, needle: Uint8Array, start = 0): number {
   if (needle.length === 0)
     return start
-  const end = haystack.length - needle.length
-  outer: for (let i = start; i <= end; i++) {
-    for (let j = 0; j < needle.length; j++) {
-      if (haystack[i + j] !== needle[j])
-        continue outer
-    }
-    return i
+  if (start > haystack.length - needle.length)
+    return -1
+  return Buffer.from(haystack.buffer, haystack.byteOffset, haystack.byteLength).indexOf(needle, start)
+}
+
+function findNextLineBoundary(rawBody: Uint8Array, dashBoundary: Uint8Array, start: number): number {
+  let searchFrom = start
+  while (searchFrom <= rawBody.length - dashBoundary.length) {
+    const idx = indexOfBytes(rawBody, dashBoundary, searchFrom)
+    if (idx === -1)
+      return -1
+    // RFC 2046: boundary delimiter MUST appear at start of body or immediately after a line break.
+    if (idx === 0 || rawBody[idx - 1] === 0x0A)
+      return idx
+    searchFrom = idx + 1
   }
   return -1
 }
@@ -227,12 +238,12 @@ function parseContentDisposition(value: string): { name: string | null, filename
   }
 }
 
-/**
- * Parse RFC 7578 `multipart/form-data` parts as zero-copy subarrays of the
- * buffered raw wire bytes so forwarding can still send the exact original wire
- * bytes untouched.
- */
-export function parseMultipartParts(rawBody: Uint8Array, boundary: string): MultipartPart[] {
+interface MultipartParseResult {
+  parts: MultipartPart[]
+  complete: boolean
+}
+
+function parseMultipartPartsDetailed(rawBody: Uint8Array, boundary: string): MultipartParseResult {
   const encoder = new TextEncoder()
   const decoder = new TextDecoder()
   const dashBoundary = encoder.encode(`--${boundary}`)
@@ -240,15 +251,22 @@ export function parseMultipartParts(rawBody: Uint8Array, boundary: string): Mult
   const headerSepLf = encoder.encode('\n\n')
 
   const parts: MultipartPart[] = []
-  let pos = indexOfBytes(rawBody, dashBoundary, 0)
+  let complete = false
+  let skippedPart = false
+  let pos = findNextLineBoundary(rawBody, dashBoundary, 0)
   if (pos === -1)
-    return parts
+    return { parts, complete: false }
 
   while (pos !== -1) {
     pos += dashBoundary.length
     // Closing delimiter `--boundary--`
-    if (pos + 1 < rawBody.length && rawBody[pos] === 0x2D && rawBody[pos + 1] === 0x2D)
+    if (pos + 1 < rawBody.length && rawBody[pos] === 0x2D && rawBody[pos + 1] === 0x2D) {
+      complete = true
       break
+    }
+    // RFC 2046 §5.1.1 permits optional linear whitespace (SP / HTAB) after `--boundary`.
+    while (pos < rawBody.length && (rawBody[pos] === 0x20 || rawBody[pos] === 0x09))
+      pos++
     // Skip CRLF or LF after boundary
     if (pos + 1 < rawBody.length && rawBody[pos] === 0x0D && rawBody[pos + 1] === 0x0A)
       pos += 2
@@ -257,7 +275,7 @@ export function parseMultipartParts(rawBody: Uint8Array, boundary: string): Mult
     else
       break
 
-    const nextBoundary = indexOfBytes(rawBody, dashBoundary, pos)
+    const nextBoundary = findNextLineBoundary(rawBody, dashBoundary, pos)
     if (nextBoundary === -1)
       break
 
@@ -300,11 +318,23 @@ export function parseMultipartParts(rawBody: Uint8Array, boundary: string): Mult
       }
       parts.push({ name, filename, contentType, body })
     }
+    else {
+      skippedPart = true
+    }
 
     pos = nextBoundary
   }
 
-  return parts
+  return { parts, complete: complete && !skippedPart }
+}
+
+/**
+ * Parse RFC 7578 `multipart/form-data` parts as zero-copy subarrays of the
+ * buffered raw wire bytes so forwarding can still send the exact original wire
+ * bytes untouched.
+ */
+export function parseMultipartParts(rawBody: Uint8Array, boundary: string): MultipartPart[] {
+  return parseMultipartPartsDetailed(rawBody, boundary).parts
 }
 
 /** Parse a `zavd` / `clamd` `zINSTREAM` reply (`stream: OK` or `stream: <sig> FOUND`). */
@@ -337,53 +367,99 @@ export function createZavdSocketScanner(target: {
         : net.createConnection({ host: target.host ?? '127.0.0.1', port: target.port ?? 3310 })
       s.setTimeout(timeoutMs)
       const onError = (err: Error) => {
+        s.off('timeout', onTimeout)
         s.destroy()
         reject(err)
       }
+      const onTimeout = () => {
+        const err = new Error('zavd socket connect timed out')
+        s.off('error', onError)
+        s.destroy(err)
+        reject(err)
+      }
       s.once('error', onError)
+      s.once('timeout', onTimeout)
       s.once('connect', () => {
         s.off('error', onError)
+        s.off('timeout', onTimeout)
         resolve(s)
       })
     })
 
     const replyChunks: Buffer[] = []
+    let replyBytes = 0
+    let replyReady = false
     let socketError: Error | null = null
     let finished = false
     let resolveReply: ((value: ScanVerdict) => void) | null = null
     let rejectReply: ((err: Error) => void) | null = null
+    let deadlineTimer: ReturnType<typeof setTimeout> | null = null
+
+    const clearDeadline = () => {
+      if (deadlineTimer) {
+        clearTimeout(deadlineTimer)
+        deadlineTimer = null
+      }
+    }
+    const finishWithVerdict = () => {
+      if (finished)
+        return
+      finished = true
+      clearDeadline()
+      const reply = Buffer.concat(replyChunks).toString('utf8')
+      const verdict = parseInstreamReply(reply)
+      socket.destroy()
+      resolveReply?.(verdict)
+    }
+    const finishWithError = (err: Error) => {
+      socketError = err
+      if (finished)
+        return
+      finished = true
+      clearDeadline()
+      socket.destroy()
+      rejectReply?.(err)
+    }
+
+    deadlineTimer = setTimeout(() => {
+      finishWithError(new Error('zavd socket scan timed out'))
+    }, timeoutMs)
+    deadlineTimer.unref?.()
 
     socket.on('data', (chunk: Buffer) => {
+      if (finished)
+        return
+      replyBytes += chunk.byteLength
+      if (replyBytes > MAX_ZAVD_REPLY_BYTES) {
+        finishWithError(new Error('zavd reply exceeded maximum length'))
+        return
+      }
       replyChunks.push(chunk)
+      if (chunk.includes(0)) {
+        replyReady = true
+        if (resolveReply)
+          finishWithVerdict()
+      }
     })
     socket.on('error', (err: Error) => {
-      socketError = err
-      if (rejectReply && !finished) {
-        finished = true
-        rejectReply(err)
-      }
+      finishWithError(err)
     })
     socket.on('timeout', () => {
-      const err = new Error('zavd socket scan timed out')
-      socketError = err
-      socket.destroy(err)
+      finishWithError(new Error('zavd socket scan timed out'))
     })
     socket.on('end', () => {
-      if (resolveReply && !finished) {
-        finished = true
-        const reply = Buffer.concat(replyChunks).toString('utf8')
-        resolveReply(parseInstreamReply(reply))
-      }
+      replyReady = true
+      if (resolveReply)
+        finishWithVerdict()
     })
     socket.on('close', () => {
       if (!finished) {
-        finished = true
-        if (socketError && rejectReply) {
-          rejectReply(socketError)
-        }
-        else if (resolveReply) {
-          const reply = Buffer.concat(replyChunks).toString('utf8')
-          resolveReply(parseInstreamReply(reply))
+        if (socketError)
+          finishWithError(socketError)
+        else {
+          replyReady = true
+          if (resolveReply)
+            finishWithVerdict()
         }
       }
     })
@@ -398,14 +474,11 @@ export function createZavdSocketScanner(target: {
         throw socketError
       for (let off = 0; off < chunk.byteLength; off += ZINSTREAM_CHUNK_SIZE) {
         const slice = chunk.subarray(off, Math.min(off + ZINSTREAM_CHUNK_SIZE, chunk.byteLength))
-        const header = Buffer.allocUnsafe(4)
-        header.writeUInt32BE(slice.byteLength, 0)
+        const frame = Buffer.allocUnsafe(4 + slice.byteLength)
+        frame.writeUInt32BE(slice.byteLength, 0)
+        frame.set(slice, 4)
         await new Promise<void>((resolve, reject) => {
-          socket.write(header, (err) => {
-            if (err)
-              return reject(err)
-            socket.write(slice, err2 => (err2 ? reject(err2) : resolve()))
-          })
+          socket.write(frame, err => (err ? reject(err) : resolve()))
         })
       }
     }
@@ -413,13 +486,18 @@ export function createZavdSocketScanner(target: {
     const end = async (): Promise<ScanVerdict> => {
       if (socketError)
         throw socketError
-      const zero = Buffer.alloc(4, 0)
-      await new Promise<void>((resolve, reject) => {
-        socket.write(zero, err => (err ? reject(err) : resolve()))
-      })
-      if (finished) {
-        if (socketError)
-          throw socketError
+      if (!replyReady && !finished) {
+        const zero = Buffer.alloc(4, 0)
+        await new Promise<void>((resolve, reject) => {
+          socket.write(zero, err => (err ? reject(err) : resolve()))
+        })
+      }
+      if (socketError)
+        throw socketError
+      if (replyReady || finished) {
+        finished = true
+        clearDeadline()
+        socket.destroy()
         return parseInstreamReply(Buffer.concat(replyChunks).toString('utf8'))
       }
       return await new Promise<ScanVerdict>((resolve, reject) => {
@@ -430,6 +508,7 @@ export function createZavdSocketScanner(target: {
 
     const abort = (): void => {
       finished = true
+      clearDeadline()
       socket.destroy()
     }
 
@@ -613,11 +692,11 @@ function overLimitResponse(maxBytes: number): Response {
   )
 }
 
-function scannerUnavailableResponse(reason: string): Response {
+function scannerUnavailableResponse(): Response {
   return new Response(
     JSON.stringify({
       error: 'scanner_unavailable',
-      message: reason,
+      message: 'Malware scanner unavailable',
     }),
     {
       status: 503,
@@ -627,6 +706,17 @@ function scannerUnavailableResponse(reason: string): Response {
       },
     },
   )
+}
+
+async function safeAbortSession(session: StreamingScanSession | null): Promise<void> {
+  if (!session?.abort)
+    return
+  try {
+    await session.abort()
+  }
+  catch {
+    // ignore cleanup error
+  }
 }
 
 /**
@@ -646,18 +736,16 @@ export async function scanRequestBody(
   if (!shouldInspectContentType(contentType, opts.contentTypes))
     return { action: 'pass', body: req.body }
 
-  // Fast-path declared Content-Length over limit before allocating buffers.
-  const clHeader = req.headers.get('content-length')
-  if (clHeader !== null) {
-    const declared = Number.parseInt(clHeader, 10)
-    if (Number.isFinite(declared) && declared > opts.maxBytes) {
+  // Fast-path declared Content-Length over limit ONLY for reject mode; for
+  // `overLimit: 'allow'` we must verify actual streamed bytes exceed `maxBytes`
+  // so an attacker cannot bypass scanning by forging a huge Content-Length.
+  const clHeader = req.headers.get('content-length')?.trim() ?? null
+  if (opts.overLimit === 'reject' && clHeader !== null && /^\d+$/.test(clHeader)) {
+    const declared = Number(clHeader)
+    if (Number.isSafeInteger(declared) && declared > opts.maxBytes) {
       metrics.overLimit++
-      if (opts.overLimit === 'reject') {
-        debugLog('scan', `Rejected over-limit request (Content-Length=${declared} > ${opts.maxBytes})`, verbose)
-        return { action: 'reject', response: overLimitResponse(opts.maxBytes) }
-      }
-      metrics.bypassed++
-      return { action: 'pass', body: req.body }
+      debugLog('scan', `Rejected over-limit request (Content-Length=${declared} > ${opts.maxBytes})`, verbose)
+      return { action: 'reject', response: overLimitResponse(opts.maxBytes) }
     }
   }
 
@@ -673,16 +761,18 @@ export async function scanRequestBody(
       metrics.bypassed++
       return { action: 'pass', body: req.body }
     }
-    return { action: 'reject', response: scannerUnavailableResponse(msg) }
+    return { action: 'reject', response: scannerUnavailableResponse() }
   }
 
-  const boundary = contentType && contentType.toLowerCase().startsWith('multipart/form-data')
+  const trimmedCt = contentType?.trim().toLowerCase() ?? ''
+  const boundary = contentType && trimmedCt.startsWith('multipart/form-data')
     ? extractMultipartBoundary(contentType)
     : null
 
   const reader = req.body.getReader()
   const chunks: Uint8Array[] = []
   let totalBytes = 0
+  let readerDone = false
 
   // For non-multipart bodies with a streaming scanner, tee chunks into the
   // scanner as they arrive while buffering up to maxBytes for forwarding.
@@ -700,15 +790,17 @@ export async function scanRequestBody(
         return { action: 'pass', body: prependChunksToStream([], reader) }
       }
       await reader.cancel().catch(() => {})
-      return { action: 'reject', response: scannerUnavailableResponse(msg) }
+      return { action: 'reject', response: scannerUnavailableResponse() }
     }
   }
 
   try {
     while (true) {
       const { done, value } = await reader.read()
-      if (done)
+      if (done) {
+        readerDone = true
         break
+      }
       if (!value || value.byteLength === 0)
         continue
 
@@ -717,7 +809,7 @@ export async function scanRequestBody(
 
       if (totalBytes > opts.maxBytes) {
         metrics.overLimit++
-        await streamSession?.abort?.()
+        await safeAbortSession(streamSession)
         if (opts.overLimit === 'reject') {
           await reader.cancel().catch(() => {})
           debugLog('scan', `Rejected over-limit streamed body (${totalBytes} > ${opts.maxBytes})`, verbose)
@@ -736,9 +828,10 @@ export async function scanRequestBody(
     metrics.bytesScanned += rawBody.byteLength
 
     if (boundary) {
-      const parts = parseMultipartParts(rawBody, boundary)
-      if (parts.length > 0) {
-        for (const part of parts) {
+      const parsed = parseMultipartPartsDetailed(rawBody, boundary)
+      let hadError = false
+      if (parsed.parts.length > 0) {
+        for (const part of parsed.parts) {
           const verdict = await scanner.scanBuffer(part.body)
           if (verdict.verdict === 'infected') {
             metrics.refused++
@@ -753,25 +846,34 @@ export async function scanRequestBody(
           }
           if (verdict.verdict === 'error' || verdict.verdict === 'limited') {
             metrics.errors++
+            hadError = true
+            debugLog('scan', `Scanner returned ${verdict.verdict} on multipart part: ${verdict.signature ?? ''}`, verbose)
             if (opts.failMode === 'fail-closed')
-              return { action: 'reject', response: scannerUnavailableResponse(verdict.signature ?? verdict.verdict) }
+              return { action: 'reject', response: scannerUnavailableResponse() }
           }
         }
+      }
+      // If multipart parsing had no parts, skipped a headerless part, or lacked
+      // a clean closing delimiter, scan the entire raw wire body so nothing can
+      // bypass inspection via malformed boundaries.
+      if (parsed.parts.length === 0 || !parsed.complete) {
+        const rawVerdict = await scanner.scanBuffer(rawBody)
+        if (rawVerdict.verdict === 'infected') {
+          metrics.refused++
+          return { action: 'reject', response: infectedResponse(rawVerdict) }
+        }
+        if (rawVerdict.verdict === 'error' || rawVerdict.verdict === 'limited') {
+          metrics.errors++
+          hadError = true
+          debugLog('scan', `Scanner returned ${rawVerdict.verdict} on raw multipart fallback: ${rawVerdict.signature ?? ''}`, verbose)
+          if (opts.failMode === 'fail-closed')
+            return { action: 'reject', response: scannerUnavailableResponse() }
+        }
+      }
+      if (hadError)
+        metrics.bypassed++
+      else
         metrics.clean++
-        return { action: 'pass', body: bytesToStream(rawBody), buffered: rawBody }
-      }
-      // Malformed multipart with no parsable parts: scan full raw wire body so nothing slips through.
-      const rawVerdict = await scanner.scanBuffer(rawBody)
-      if (rawVerdict.verdict === 'infected') {
-        metrics.refused++
-        return { action: 'reject', response: infectedResponse(rawVerdict) }
-      }
-      if (rawVerdict.verdict === 'error' || rawVerdict.verdict === 'limited') {
-        metrics.errors++
-        if (opts.failMode === 'fail-closed')
-          return { action: 'reject', response: scannerUnavailableResponse(rawVerdict.signature ?? rawVerdict.verdict) }
-      }
-      metrics.clean++
       return { action: 'pass', body: bytesToStream(rawBody), buffered: rawBody }
     }
 
@@ -786,23 +888,30 @@ export async function scanRequestBody(
     }
     if (verdict.verdict === 'error' || verdict.verdict === 'limited') {
       metrics.errors++
+      debugLog('scan', `Scanner returned ${verdict.verdict}: ${verdict.signature ?? ''}`, verbose)
       if (opts.failMode === 'fail-closed')
-        return { action: 'reject', response: scannerUnavailableResponse(verdict.signature ?? verdict.verdict) }
+        return { action: 'reject', response: scannerUnavailableResponse() }
+      metrics.bypassed++
+      return { action: 'pass', body: bytesToStream(rawBody), buffered: rawBody }
     }
 
     metrics.clean++
     return { action: 'pass', body: bytesToStream(rawBody), buffered: rawBody }
   }
   catch (err) {
-    await streamSession?.abort?.()
+    await safeAbortSession(streamSession)
     metrics.errors++
     const msg = err instanceof Error ? err.message : String(err)
     debugLog('scan', `Scan error: ${msg}`, verbose)
     if (opts.failMode === 'fail-open') {
       metrics.bypassed++
+      if (!readerDone)
+        return { action: 'pass', body: prependChunksToStream(chunks, reader) }
       const partial = concatChunks(chunks, totalBytes)
       return { action: 'pass', body: bytesToStream(partial), buffered: partial }
     }
-    return { action: 'reject', response: scannerUnavailableResponse(msg) }
+    if (!readerDone)
+      await reader.cancel().catch(() => {})
+    return { action: 'reject', response: scannerUnavailableResponse() }
   }
 }

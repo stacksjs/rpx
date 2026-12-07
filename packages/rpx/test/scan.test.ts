@@ -388,4 +388,105 @@ describe('per-route request body scanning (Guardian P8.20)', () => {
     expect(upstreamHits.length).toBe(1)
     expect(new TextDecoder().decode(upstreamHits[0]!.body)).toBe(jsonBody)
   })
+
+  it('catches EICAR in multipart with RFC 2046 trailing whitespace or missing closing delimiter', async () => {
+    const boundary = 'B123'
+    // First part benign, second boundary has trailing spaces (RFC 2046 LWSP) and no closing --boundary--
+    const crafted = new TextEncoder().encode(
+      `--${boundary}\r\nContent-Disposition: form-data; name="ok"\r\n\r\nbenign\r\n`
+      + `--${boundary}   \r\nContent-Disposition: form-data; name="evil"; filename="x.bin"\r\n\r\n${EICAR}\r\n`,
+    )
+    const handler = createProxyFetchHandler(() => ({
+      sourceHost: upstreamHost,
+      scan: resolveScan({ scanner: createEicarScanner() }),
+    }))
+    const res = await handler(new Request('https://upload.localhost/files', {
+      method: 'POST',
+      headers: {
+        'host': 'upload.localhost',
+        'content-type': `multipart/form-data; boundary=${boundary}`,
+      },
+      body: crafted,
+    }))
+    expect(res!.status).toBe(403)
+    expect(upstreamHits.length).toBe(0)
+  })
+
+  it('does not bypass scanning on forged large Content-Length under overLimit allow', async () => {
+    const eicarBytes = new TextEncoder().encode(EICAR)
+    const handler = createProxyFetchHandler(() => ({
+      sourceHost: upstreamHost,
+      scan: resolveScan({ maxBytes: 1024, overLimit: 'allow', scanner: createEicarScanner() }),
+    }))
+    const res = await handler(new Request('https://upload.localhost/bin', {
+      method: 'POST',
+      headers: {
+        'host': 'upload.localhost',
+        'content-type': 'application/octet-stream',
+        'content-length': '999999',
+      },
+      body: eicarBytes,
+    }))
+    expect(res!.status).toBe(403)
+    expect(upstreamHits.length).toBe(0)
+  })
+
+  it('preserves full unread stream when fail-open triggers mid-stream', async () => {
+    const chunk1 = new TextEncoder().encode('first-chunk-')
+    const chunk2 = new TextEncoder().encode('second-chunk-preserved')
+    const failingStreamScanner: BodyScanner = {
+      scanBuffer: () => ({ verdict: 'clean', signature: null }),
+      openStream() {
+        return {
+          write() {
+            throw new Error('stream write boom')
+          },
+          end: () => ({ verdict: 'clean', signature: null }),
+          abort() {
+            throw new Error('abort also failed')
+          },
+        }
+      },
+    }
+    const handler = createProxyFetchHandler(() => ({
+      sourceHost: upstreamHost,
+      scan: resolveScan({ failMode: 'fail-open', scanner: failingStreamScanner }),
+    }))
+    const res = await handler(new Request('https://upload.localhost/bin', {
+      method: 'POST',
+      headers: { 'host': 'upload.localhost', 'content-type': 'application/octet-stream' },
+      body: new ReadableStream({
+        start(controller) {
+          controller.enqueue(chunk1)
+          controller.enqueue(chunk2)
+          controller.close()
+        },
+      }),
+    }))
+    expect(res!.status).toBe(200)
+    expect(upstreamHits.length).toBe(1)
+    expect(new TextDecoder().decode(upstreamHits[0]!.body)).toBe('first-chunk-second-chunk-preserved')
+  })
+
+  it('does not leak internal scanner error paths in 503 responses', async () => {
+    const handler = createProxyFetchHandler(() => ({
+      sourceHost: upstreamHost,
+      scan: resolveScan({
+        failMode: 'fail-closed',
+        scanner: {
+          scanBuffer() {
+            throw new Error('ENOENT: /var/run/secret-internal-zavd.sock')
+          },
+        },
+      }),
+    }))
+    const res = await handler(new Request('https://upload.localhost/bin', {
+      method: 'POST',
+      headers: { 'host': 'upload.localhost', 'content-type': 'application/octet-stream' },
+      body: 'abc',
+    }))
+    expect(res!.status).toBe(503)
+    const body = await res!.text()
+    expect(body).not.toContain('secret-internal-zavd.sock')
+  })
 })
