@@ -14,10 +14,34 @@ const c = @import("waf_c");
 var handle: ?*c.zig_waf_t = null;
 var plugins_handle: ?*c.zig_waf_plugins_t = null;
 var io_handle: ?std.Io = null;
+var configured_spool_dir: []const u8 = "/tmp";
+var configured_max_body_bytes: u64 = body_spool.default_max_body_bytes;
+var server_host: []const u8 = "127.0.0.1";
+var server_port: u16 = 80;
+
+pub const Decision = struct {
+    blocked: bool = false,
+    status: u16 = 403,
+};
+
+fn isAllowedSpoolPath(path: []const u8) bool {
+    if (path.len == 0 or path.len >= 256) return false;
+    if (std.mem.indexOfAny(u8, path, "\x00\r\n") != null) return false;
+    const base = std.mem.trimEnd(u8, configured_spool_dir, "/");
+    if (base.len == 0) return false;
+    if (!std.mem.startsWith(u8, path, base)) return false;
+    if (path.len <= base.len + 1 or path[base.len] != '/') return false;
+    const filename = path[base.len + 1 ..];
+    // Strictly a single regular spool file created by rpx directly inside spool_dir.
+    if (std.mem.indexOfScalar(u8, filename, '/') != null) return false;
+    if (std.mem.indexOf(u8, filename, "..") != null) return false;
+    return std.mem.startsWith(u8, filename, "rpx-spool-");
+}
 
 /// C ABI callback registered as `@inspectFile` via `zig_waf_register_operator`.
-/// Scans an in-memory payload or on-disk spool path with bounded 64 KiB
-/// streaming memory (never loading large uploads into RAM).
+/// Scans an in-memory payload or verified rpx spool file path with bounded
+/// 64 KiB streaming memory. Never opens arbitrary user-supplied paths (such as
+/// `/dev/zero` or `/etc/passwd`).
 fn inspectFileCallback(
     _: ?*anyopaque,
     _: [*c]const u8,
@@ -31,10 +55,16 @@ fn inspectFileCallback(
     if (std.mem.indexOf(u8, slice, body_spool.eicar_signature) != null) {
         return c.ZIG_WAF_OPERATOR_MATCH;
     }
-    // If input looks like a spooled file path (e.g. FILES_TMPNAMES), stream-scan it.
-    if (slice.len > 1 and slice.len < 256 and slice[0] == '/' and std.mem.indexOfScalar(u8, slice, '\n') == null) {
+    // Only open a file if it is strictly a verified rpx spool file inside
+    // `configured_spool_dir`, never arbitrary attacker-controlled paths.
+    if (isAllowedSpoolPath(slice)) {
         if (io_handle) |io| {
-            const hit = body_spool.scanFileForEicar(io, slice) catch return c.ZIG_WAF_OPERATOR_NO_MATCH;
+            const hit = body_spool.scanFileForEicarBounded(io, slice, configured_max_body_bytes) catch {
+                if (@hasDecl(c, "ZIG_WAF_OPERATOR_UNAVAILABLE")) {
+                    return c.ZIG_WAF_OPERATOR_UNAVAILABLE;
+                }
+                return c.ZIG_WAF_OPERATOR_MATCH;
+            };
             if (hit) return c.ZIG_WAF_OPERATOR_MATCH;
         }
     }
@@ -44,8 +74,21 @@ fn inspectFileCallback(
 /// Compile `rules` (a SecLang config) and stand up the WAF with `@inspectFile`
 /// registered over the C ABI, resolving any `@pmFromFile` / `@ipMatchFromFile`
 /// data files against `data_dir` (the rules file's directory).
-pub fn init(io: std.Io, rules: []const u8, data_dir: []const u8) bool {
+pub fn init(
+    io: std.Io,
+    rules: []const u8,
+    data_dir: []const u8,
+    spool_dir: []const u8,
+    max_body_bytes: u64,
+    bind_host: []const u8,
+    listen_port: u16,
+) bool {
     io_handle = io;
+    configured_spool_dir = spool_dir;
+    configured_max_body_bytes = max_body_bytes;
+    server_host = bind_host;
+    server_port = listen_port;
+
     var plugins: ?*c.zig_waf_plugins_t = null;
     if (c.zig_waf_plugins_create(&plugins) != c.ZIG_WAF_OK) return false;
     const op_name = "inspectFile";
@@ -80,87 +123,151 @@ pub fn init(io: std.Io, rules: []const u8, data_dir: []const u8) bool {
 /// request (phases 1-2) and response (phases 3-4) evaluation.
 pub const Inspector = struct {
     tx: ?*c.zig_waf_transaction_t,
+    failed: bool = false,
 
     pub fn begin(client_address: []const u8, client_port: u16) Inspector {
-        const waf = handle orelse return .{ .tx = null };
+        const waf = handle orelse return .{ .tx = null, .failed = true };
         var tx: ?*c.zig_waf_transaction_t = null;
-        if (c.zig_waf_transaction_create(waf, &tx) != c.ZIG_WAF_OK) return .{ .tx = null };
-        const server = "127.0.0.1";
-        _ = c.zig_waf_transaction_process_connection(tx, client_address.ptr, client_address.len, client_port, server, server.len, 80);
-        return .{ .tx = tx };
+        if (c.zig_waf_transaction_create(waf, &tx) != c.ZIG_WAF_OK) return .{ .tx = null, .failed = true };
+        if (c.zig_waf_transaction_process_connection(
+            tx,
+            client_address.ptr,
+            client_address.len,
+            client_port,
+            server_host.ptr,
+            server_host.len,
+            server_port,
+        ) != c.ZIG_WAF_OK) {
+            c.zig_waf_transaction_destroy(tx);
+            return .{ .tx = null, .failed = true };
+        }
+        return .{ .tx = tx, .failed = false };
     }
 
     pub fn deinit(self: *Inspector) void {
-        if (self.tx) |tx| c.zig_waf_transaction_destroy(tx);
+        if (self.tx) |tx| {
+            // Run Phase-5 logging before destroying the transaction so audit logs fire.
+            if (@hasDecl(c, "ZIG_WAF_PHASE_LOGGING")) {
+                _ = c.zig_waf_transaction_evaluate_phase(tx, c.ZIG_WAF_PHASE_LOGGING);
+            }
+            c.zig_waf_transaction_destroy(tx);
+        }
         self.tx = null;
     }
 
     /// Run `head` and in-memory `body` through request-headers (phase 1) and
-    /// request-body (phase 2). Returns true if an enforced intervention fired.
-    pub fn inspectRequest(self: *Inspector, head: http.RequestHead, body: []const u8) bool {
-        const tx = self.tx orelse return false;
+    /// request-body (phase 2). Fails closed on engine errors.
+    pub fn inspectRequest(self: *Inspector, head: http.RequestHead, body: []const u8) Decision {
+        if (self.failed) return .{ .blocked = true, .status = 500 };
+        const tx = self.tx orelse return .{ .blocked = true, .status = 500 };
         if (c.zig_waf_transaction_process_uri(tx, head.target.ptr, head.target.len, head.method.ptr, head.method.len, head.version.ptr, head.version.len) != c.ZIG_WAF_OK)
-            return false;
+            return .{ .blocked = true, .status = 400 };
         for (head.headers) |field| {
-            _ = c.zig_waf_transaction_add_request_header(tx, field.name.ptr, field.name.len, field.value.ptr, field.value.len);
+            if (c.zig_waf_transaction_add_request_header(tx, field.name.ptr, field.name.len, field.value.ptr, field.value.len) != c.ZIG_WAF_OK)
+                return .{ .blocked = true, .status = 400 };
         }
 
-        _ = c.zig_waf_transaction_process_request_headers(tx);
-        _ = c.zig_waf_transaction_evaluate_phase(tx, c.ZIG_WAF_PHASE_REQUEST_HEADERS);
-        if (blocked(tx)) return true;
+        if (c.zig_waf_transaction_process_request_headers(tx) != c.ZIG_WAF_OK)
+            return .{ .blocked = true, .status = 500 };
+        if (c.zig_waf_transaction_evaluate_phase(tx, c.ZIG_WAF_PHASE_REQUEST_HEADERS) != c.ZIG_WAF_OK)
+            return .{ .blocked = true, .status = 500 };
+        const p1 = decisionOf(tx);
+        if (p1.blocked) return p1;
 
         if (body.len != 0) {
-            _ = c.zig_waf_transaction_write_request_body(tx, body.ptr, body.len);
+            if (c.zig_waf_transaction_write_request_body(tx, body.ptr, body.len) != c.ZIG_WAF_OK)
+                return .{ .blocked = true, .status = 500 };
         }
-        _ = c.zig_waf_transaction_process_request_body(tx);
-        _ = c.zig_waf_transaction_evaluate_phase(tx, c.ZIG_WAF_PHASE_REQUEST_BODY);
-        return blocked(tx);
+        if (c.zig_waf_transaction_process_request_body(tx) != c.ZIG_WAF_OK)
+            return .{ .blocked = true, .status = 500 };
+        if (c.zig_waf_transaction_evaluate_phase(tx, c.ZIG_WAF_PHASE_REQUEST_BODY) != c.ZIG_WAF_OK)
+            return .{ .blocked = true, .status = 500 };
+        return decisionOf(tx);
     }
 
-    /// Run `head` through phase 1, and inspect a spooled on-disk body path
-    /// through `@inspectFile` without loading the full upload into RAM.
-    pub fn inspectSpooledRequest(self: *Inspector, head: http.RequestHead, spool_path: []const u8) bool {
-        const tx = self.tx orelse return false;
+    /// Run `head` through phase 1 and stream the decoded prefix (up to
+    /// `body_spool.default_in_memory_cap`) of a spooled upload into phase 2 so
+    /// body-processor rules inspect actual payload bytes instead of a file path.
+    /// Full-file malware scanning is performed by `body_spool.scanBody`.
+    pub fn inspectSpooledRequest(self: *Inspector, io: std.Io, head: http.RequestHead, spool_path: []const u8) Decision {
+        if (self.failed) return .{ .blocked = true, .status = 500 };
+        const tx = self.tx orelse return .{ .blocked = true, .status = 500 };
         if (c.zig_waf_transaction_process_uri(tx, head.target.ptr, head.target.len, head.method.ptr, head.method.len, head.version.ptr, head.version.len) != c.ZIG_WAF_OK)
-            return false;
+            return .{ .blocked = true, .status = 400 };
         for (head.headers) |field| {
-            _ = c.zig_waf_transaction_add_request_header(tx, field.name.ptr, field.name.len, field.value.ptr, field.value.len);
+            if (c.zig_waf_transaction_add_request_header(tx, field.name.ptr, field.name.len, field.value.ptr, field.value.len) != c.ZIG_WAF_OK)
+                return .{ .blocked = true, .status = 400 };
         }
-        _ = c.zig_waf_transaction_process_request_headers(tx);
-        _ = c.zig_waf_transaction_evaluate_phase(tx, c.ZIG_WAF_PHASE_REQUEST_HEADERS);
-        if (blocked(tx)) return true;
+        if (c.zig_waf_transaction_process_request_headers(tx) != c.ZIG_WAF_OK)
+            return .{ .blocked = true, .status = 500 };
+        if (c.zig_waf_transaction_evaluate_phase(tx, c.ZIG_WAF_PHASE_REQUEST_HEADERS) != c.ZIG_WAF_OK)
+            return .{ .blocked = true, .status = 500 };
+        const p1 = decisionOf(tx);
+        if (p1.blocked) return p1;
 
-        // Pass the spool path into phase 2 so `@inspectFile` rules inspect the
-        // file in bounded streaming chunks without buffering 50 MB in RAM.
         if (spool_path.len != 0) {
-            _ = c.zig_waf_transaction_write_request_body(tx, spool_path.ptr, spool_path.len);
+            const file = std.Io.Dir.cwd().openFile(io, spool_path, .{}) catch return .{ .blocked = true, .status = 500 };
+            defer file.close(io);
+            var buf: [16 * 1024]u8 = undefined;
+            var reader = file.reader(io, &.{});
+            var remaining: usize = body_spool.default_in_memory_cap;
+            while (remaining > 0) {
+                const want = @min(buf.len, remaining);
+                var vec: [1][]u8 = .{buf[0..want]};
+                const n = reader.interface.readVec(&vec) catch |err| switch (err) {
+                    error.EndOfStream => break,
+                    else => return .{ .blocked = true, .status = 500 },
+                };
+                if (n == 0) break;
+                if (c.zig_waf_transaction_write_request_body(tx, buf[0..n].ptr, n) != c.ZIG_WAF_OK)
+                    return .{ .blocked = true, .status = 500 };
+                remaining -= n;
+            }
         }
-        _ = c.zig_waf_transaction_process_request_body(tx);
-        _ = c.zig_waf_transaction_evaluate_phase(tx, c.ZIG_WAF_PHASE_REQUEST_BODY);
-        return blocked(tx);
+        if (c.zig_waf_transaction_process_request_body(tx) != c.ZIG_WAF_OK)
+            return .{ .blocked = true, .status = 500 };
+        if (c.zig_waf_transaction_evaluate_phase(tx, c.ZIG_WAF_PHASE_REQUEST_BODY) != c.ZIG_WAF_OK)
+            return .{ .blocked = true, .status = 500 };
+        return decisionOf(tx);
     }
 
-    pub fn inspectResponse(self: *Inspector, head: http.ResponseHead, body: []const u8) bool {
-        const tx = self.tx orelse return false;
+    pub fn inspectResponse(self: *Inspector, head: http.ResponseHead, body: []const u8) Decision {
+        if (self.failed) return .{ .blocked = true, .status = 500 };
+        const tx = self.tx orelse return .{ .blocked = true, .status = 500 };
         for (head.headers) |field| {
-            _ = c.zig_waf_transaction_add_response_header(tx, field.name.ptr, field.name.len, field.value.ptr, field.value.len);
+            if (c.zig_waf_transaction_add_response_header(tx, field.name.ptr, field.name.len, field.value.ptr, field.value.len) != c.ZIG_WAF_OK)
+                return .{ .blocked = true, .status = 502 };
         }
-        _ = c.zig_waf_transaction_process_response_headers(tx, head.status, head.version.ptr, head.version.len);
-        _ = c.zig_waf_transaction_evaluate_phase(tx, c.ZIG_WAF_PHASE_RESPONSE_HEADERS);
-        if (blocked(tx)) return true;
+        if (c.zig_waf_transaction_process_response_headers(tx, head.status, head.version.ptr, head.version.len) != c.ZIG_WAF_OK)
+            return .{ .blocked = true, .status = 502 };
+        if (c.zig_waf_transaction_evaluate_phase(tx, c.ZIG_WAF_PHASE_RESPONSE_HEADERS) != c.ZIG_WAF_OK)
+            return .{ .blocked = true, .status = 502 };
+        const p3 = decisionOf(tx);
+        if (p3.blocked) return p3;
 
         if (body.len != 0) {
-            _ = c.zig_waf_transaction_write_response_body(tx, body.ptr, body.len);
+            if (c.zig_waf_transaction_write_response_body(tx, body.ptr, body.len) != c.ZIG_WAF_OK)
+                return .{ .blocked = true, .status = 502 };
         }
-        _ = c.zig_waf_transaction_process_response_body(tx);
-        _ = c.zig_waf_transaction_evaluate_phase(tx, c.ZIG_WAF_PHASE_RESPONSE_BODY);
-        return blocked(tx);
+        if (c.zig_waf_transaction_process_response_body(tx) != c.ZIG_WAF_OK)
+            return .{ .blocked = true, .status = 502 };
+        if (c.zig_waf_transaction_evaluate_phase(tx, c.ZIG_WAF_PHASE_RESPONSE_BODY) != c.ZIG_WAF_OK)
+            return .{ .blocked = true, .status = 502 };
+        return decisionOf(tx);
     }
 };
 
-fn blocked(tx: ?*c.zig_waf_transaction_t) bool {
+fn decisionOf(tx: ?*c.zig_waf_transaction_t) Decision {
     var decision: c.zig_waf_intervention_t = std.mem.zeroes(c.zig_waf_intervention_t);
     decision.struct_size = @sizeOf(c.zig_waf_intervention_t);
     decision.abi_version = c.ZIG_WAF_ABI_VERSION;
-    return c.zig_waf_transaction_intervention(tx, &decision) == c.ZIG_WAF_OK and decision.enforced != 0;
+    if (c.zig_waf_transaction_intervention(tx, &decision) != c.ZIG_WAF_OK) {
+        return .{ .blocked = true, .status = 500 };
+    }
+    if (decision.enforced == 0) return .{ .blocked = false };
+    const status: u16 = if (decision.status >= 100 and decision.status <= 599)
+        @intCast(decision.status)
+    else
+        403;
+    return .{ .blocked = true, .status = status };
 }

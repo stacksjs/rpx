@@ -17,6 +17,7 @@
 //! path (the new `std.Io` exposes no socket→socket splice; file→socket offload
 //! lives on `Stream.Writer.sendFile`).
 const std = @import("std");
+const builtin = @import("builtin");
 const http = @import("http");
 const body_spool = @import("body_spool");
 const build_options = @import("build_options");
@@ -31,89 +32,212 @@ var tls_active: bool = false;
 var spool_config: body_spool.Config = .{};
 /// Lock-free dataplane metrics for spooled, scanned, and refused requests.
 var spool_metrics: body_spool.Metrics = .{};
+/// Maximum concurrent client connections (configurable via `--max-connections`).
+var max_connections: u32 = 4096;
+/// Current live client connections.
+var active_connections: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 
 const BUF_SIZE: usize = 64 * 1024;
 /// Cap on the request-head bytes we buffer for inspection before forwarding.
 const HEAD_BUF_SIZE: usize = 16 * 1024;
 const MAX_HEADERS: usize = 128;
-/// Request bodies up to this size are buffered for WAF phase-2 inspection;
-/// larger bodies stream through uninspected. Zero in a non-WAF build so the
-/// plain proxy carries no extra per-connection buffer.
+/// Request/response bodies up to this size are buffered in-memory for WAF
+/// inspection; larger request bodies spill to disk via `body_spool`. Zero in a
+/// non-WAF build so the plain proxy carries no extra per-connection buffer.
 const BODY_CAP: usize = if (build_options.has_waf) 128 * 1024 else 0;
+/// Sized to hold both decoded and wire slices for in-memory chunked bodies up
+/// to `BODY_CAP`, or a contiguous head + response body up to `HEAD_BUF_SIZE + BODY_CAP`.
+const BODY_BUF_SIZE: usize = if (build_options.has_waf) (2 * BODY_CAP + HEAD_BUF_SIZE) else 0;
+const WRITE_BUF_SIZE: usize = 8 * 1024;
+const SOCKET_TIMEOUT_SECS: i64 = 30;
+const MAX_INTERIM_RESPONSES: usize = 8;
 
 /// The upstream every accepted connection is proxied to. Set once in `main`;
 /// read-only thereafter, so sharing it across connection tasks is safe.
 var upstream_addr: net.IpAddress = undefined;
 
+const CliConfig = struct {
+    listen_port: u16,
+    up_host: []const u8,
+    up_port: u16,
+    bind_host: []const u8 = "0.0.0.0",
+    rules_path: ?[]const u8 = null,
+    tls_cert: ?[]const u8 = null,
+    tls_key: ?[]const u8 = null,
+    max_body_bytes: u64 = body_spool.default_max_body_bytes,
+    spool_dir: []const u8 = "/tmp",
+    over_limit_policy: body_spool.OverLimitPolicy = .reject,
+    max_connections: u32 = 4096,
+};
+
+fn parseCliSlice(argv: []const []const u8, has_waf: bool, has_tls: bool) !CliConfig {
+    var positionals: [5][]const u8 = undefined;
+    var pos_count: usize = 0;
+
+    var tls_cert: ?[]const u8 = null;
+    var tls_key: ?[]const u8 = null;
+    var max_body_bytes: u64 = body_spool.default_max_body_bytes;
+    var spool_dir: []const u8 = "/tmp";
+    var over_limit_policy: body_spool.OverLimitPolicy = .reject;
+    var max_conns: u32 = 4096;
+
+    var i: usize = 0;
+    while (i < argv.len) : (i += 1) {
+        const arg = argv[i];
+        if (std.mem.startsWith(u8, arg, "--")) {
+            if (std.mem.eql(u8, arg, "--max-body-bytes")) {
+                if (i + 1 >= argv.len) return error.MissingFlagValue;
+                i += 1;
+                max_body_bytes = std.fmt.parseInt(u64, argv[i], 10) catch return error.InvalidFlagValue;
+            } else if (std.mem.eql(u8, arg, "--spool-dir")) {
+                if (i + 1 >= argv.len) return error.MissingFlagValue;
+                i += 1;
+                if (argv[i].len == 0) return error.InvalidFlagValue;
+                spool_dir = argv[i];
+            } else if (std.mem.eql(u8, arg, "--over-limit")) {
+                if (i + 1 >= argv.len) return error.MissingFlagValue;
+                i += 1;
+                if (std.mem.eql(u8, argv[i], "reject")) {
+                    over_limit_policy = .reject;
+                } else if (std.mem.eql(u8, argv[i], "stream")) {
+                    over_limit_policy = .stream;
+                } else {
+                    return error.InvalidFlagValue;
+                }
+            } else if (std.mem.eql(u8, arg, "--tls-cert")) {
+                if (i + 1 >= argv.len) return error.MissingFlagValue;
+                i += 1;
+                tls_cert = argv[i];
+            } else if (std.mem.eql(u8, arg, "--tls-key")) {
+                if (i + 1 >= argv.len) return error.MissingFlagValue;
+                i += 1;
+                tls_key = argv[i];
+            } else if (std.mem.eql(u8, arg, "--max-connections")) {
+                if (i + 1 >= argv.len) return error.MissingFlagValue;
+                i += 1;
+                max_conns = std.fmt.parseInt(u32, argv[i], 10) catch return error.InvalidFlagValue;
+                if (max_conns == 0) return error.InvalidFlagValue;
+            } else {
+                return error.UnknownFlag;
+            }
+        } else {
+            if (pos_count >= positionals.len) return error.TooManyArguments;
+            positionals[pos_count] = arg;
+            pos_count += 1;
+        }
+    }
+
+    if (pos_count < 3) return error.MissingArguments;
+    const listen_port = parsePort(positionals[0]) orelse return error.InvalidPort;
+    const up_host = positionals[1];
+    const up_port = parsePort(positionals[2]) orelse return error.InvalidPort;
+    const bind_host = if (pos_count >= 4) positionals[3] else "0.0.0.0";
+    const rules_path = if (pos_count >= 5) positionals[4] else null;
+
+    if (has_waf and rules_path == null) return error.MissingRulesFile;
+    if ((tls_cert != null) != (tls_key != null)) return error.IncompleteTlsFlags;
+    if ((tls_cert != null or tls_key != null) and !has_tls) return error.TlsNotCompiledIn;
+
+    return .{
+        .listen_port = listen_port,
+        .up_host = up_host,
+        .up_port = up_port,
+        .bind_host = bind_host,
+        .rules_path = rules_path,
+        .tls_cert = tls_cert,
+        .tls_key = tls_key,
+        .max_body_bytes = max_body_bytes,
+        .spool_dir = spool_dir,
+        .over_limit_policy = over_limit_policy,
+        .max_connections = max_conns,
+    };
+}
+
+fn ignoreSigpipe() void {
+    if (comptime builtin.os.tag != .windows) {
+        const act = std.posix.Sigaction{
+            .handler = .{ .handler = std.posix.SIG.IGN },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        std.posix.sigaction(std.posix.SIG.PIPE, &act, null);
+    }
+}
+
+fn configureSocket(stream: net.Stream) void {
+    if (comptime builtin.os.tag == .windows) return;
+    const fd = stream.socket.handle;
+    const one: i32 = 1;
+    std.posix.setsockopt(fd, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, std.mem.asBytes(&one)) catch {};
+    const tv = std.posix.timeval{
+        .sec = SOCKET_TIMEOUT_SECS,
+        .usec = 0,
+    };
+    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
+}
+
 pub fn main(init: std.process.Init) !void {
+    ignoreSigpipe();
+
     const io = init.io;
-    var args = std.process.Args.Iterator.init(init.minimal.args);
-    _ = args.next(); // argv[0]
-    const listen_port = parsePort(args.next()) orelse
-        fatal("usage: rpx-dataplane <listenPort> <upstreamHost> <upstreamPort> [bindHost]");
-    const up_host = args.next() orelse fatal("missing upstream host");
-    const up_port = parsePort(args.next()) orelse fatal("missing upstream port");
-    // Optional bind host; default to every interface (a real front-end). Pass
-    // 127.0.0.1 to restrict to loopback (what the local bench uses).
-    const bind_host = args.next() orelse "0.0.0.0";
-    // Optional SecLang rules file; only meaningful in a -Dwaf build.
-    const rules_path = args.next();
+    const gpa = init.gpa;
+
+    var raw_args: std.ArrayList([]const u8) = .empty;
+    defer raw_args.deinit(gpa);
+    var arg_iter = std.process.Args.Iterator.init(init.minimal.args);
+    _ = arg_iter.next(); // argv[0]
+    while (arg_iter.next()) |arg| {
+        try raw_args.append(gpa, arg);
+    }
+
+    const cli = parseCliSlice(raw_args.items, build_options.has_waf, build_options.has_tls) catch |err| switch (err) {
+        error.MissingArguments => fatal("usage: rpx-dataplane <listenPort> <upstreamHost> <upstreamPort> [bindHost] [rulesPath] [flags]"),
+        error.TooManyArguments => fatal("too many positional arguments"),
+        error.InvalidPort => fatal("invalid port (expected 1..65535)"),
+        error.MissingFlagValue => fatal("missing value for CLI flag"),
+        error.InvalidFlagValue => fatal("invalid value for CLI flag"),
+        error.UnknownFlag => fatal("unknown CLI flag"),
+        error.MissingRulesFile => fatal("this is a -Dwaf build: pass a rules file as the 5th positional argument"),
+        error.IncompleteTlsFlags => fatal("--tls-cert and --tls-key must both be provided"),
+        error.TlsNotCompiledIn => fatal("--tls-cert/--tls-key passed, but this binary was built without -Dtls"),
+    };
+
+    spool_config.max_body_bytes = cli.max_body_bytes;
+    spool_config.spool_dir = cli.spool_dir;
+    spool_config.over_limit_policy = cli.over_limit_policy;
+    max_connections = cli.max_connections;
 
     if (build_options.has_waf) {
-        const path = rules_path orelse fatal("this is a -Dwaf build: pass a rules file as the 5th argument");
-        const rules = std.Io.Dir.cwd().readFileAlloc(io, path, init.gpa, .limited(16 * 1024 * 1024)) catch
+        const path = cli.rules_path orelse unreachable;
+        const rules = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(16 * 1024 * 1024)) catch
             fatal("cannot read the rules file");
-        defer init.gpa.free(rules);
+        defer gpa.free(rules);
         // Data files referenced by @pmFromFile resolve relative to the rules
         // file's directory (SecDataDir semantics).
         const data_dir = std.fs.path.dirname(path) orelse ".";
-        if (!waf_engine.init(io, rules, data_dir)) fatal("rules failed to compile (run `zig-waf validate` for diagnostics)");
+        if (!waf_engine.init(
+            io,
+            rules,
+            data_dir,
+            spool_config.spool_dir,
+            spool_config.max_body_bytes,
+            cli.bind_host,
+            cli.listen_port,
+        )) fatal("rules failed to compile (run `zig-waf validate` for diagnostics)");
     }
 
-    // Optional spooling / upload-inspection CLI overrides.
-    {
-        var flag_scan = std.process.Args.Iterator.init(init.minimal.args);
-        while (flag_scan.next()) |arg| {
-            if (std.mem.eql(u8, arg, "--max-body-bytes")) {
-                if (flag_scan.next()) |v| {
-                    spool_config.max_body_bytes = std.fmt.parseInt(u64, v, 10) catch fatal("invalid --max-body-bytes");
-                }
-            } else if (std.mem.eql(u8, arg, "--spool-dir")) {
-                if (flag_scan.next()) |v| spool_config.spool_dir = v;
-            } else if (std.mem.eql(u8, arg, "--over-limit")) {
-                if (flag_scan.next()) |v| {
-                    if (std.mem.eql(u8, v, "reject")) {
-                        spool_config.over_limit_policy = .reject;
-                    } else if (std.mem.eql(u8, v, "stream")) {
-                        spool_config.over_limit_policy = .stream;
-                    } else {
-                        fatal("invalid --over-limit (expected reject or stream)");
-                    }
-                }
-            }
-        }
-    }
-
-    // Optional TLS termination: `--tls-cert <abs.pem> --tls-key <abs.pem>` (only
-    // meaningful in a -Dtls build). When both are present every connection is
-    // TLS-terminated before HTTP handling; the upstream stays plaintext.
     if (build_options.has_tls) {
-        var scan = std.process.Args.Iterator.init(init.minimal.args);
-        var cert_path: ?[]const u8 = null;
-        var key_path: ?[]const u8 = null;
-        while (scan.next()) |arg| {
-            if (std.mem.eql(u8, arg, "--tls-cert")) cert_path = scan.next();
-            if (std.mem.eql(u8, arg, "--tls-key")) key_path = scan.next();
-        }
-        if (cert_path) |cert| if (key_path) |key| {
-            if (!tls_hook.init(io, cert, key)) fatal("cannot load the TLS certificate/key (need absolute PEM paths)");
+        if (cli.tls_cert) |cert| {
+            const key = cli.tls_key orelse unreachable;
+            if (!tls_hook.init(gpa, io, cert, key)) fatal("cannot load the TLS certificate/key (need absolute PEM paths)");
             tls_active = true;
-        };
+        }
     }
 
-    upstream_addr = net.IpAddress.parse(up_host, up_port) catch fatal("invalid upstream host (expected an IP literal)");
+    upstream_addr = net.IpAddress.parse(cli.up_host, cli.up_port) catch fatal("invalid upstream host (expected an IP literal)");
 
-    var listen_addr = net.IpAddress.parse(bind_host, listen_port) catch fatal("invalid bind host");
+    var listen_addr = net.IpAddress.parse(cli.bind_host, cli.listen_port) catch fatal("invalid bind host");
     var server = listen_addr.listen(io, .{ .reuse_address = true }) catch fatal("listen failed");
     defer server.deinit(io);
 
@@ -125,10 +249,27 @@ pub fn main(init: std.process.Init) !void {
     while (true) {
         const client = server.accept(io) catch |err| switch (err) {
             error.Canceled => return err,
+            error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => {
+                // Avoid a 100% CPU busy-spin when out of file descriptors.
+                (std.Io.Clock.Duration{
+                    .clock = .awake,
+                    .raw = .fromMilliseconds(50),
+                }).sleep(io) catch {};
+                continue;
+            },
             else => continue, // transient accept error — keep serving
         };
-        group.concurrent(io, handleConn, .{ io, client }) catch {
+
+        const prev = active_connections.fetchAdd(1, .acq_rel);
+        if (prev >= max_connections) {
+            _ = active_connections.fetchSub(1, .acq_rel);
+            client.close(io);
+            continue;
+        }
+
+        group.concurrent(io, handleConn, .{ gpa, io, client }) catch {
             // Out of concurrency capacity: drop this connection rather than block.
+            _ = active_connections.fetchSub(1, .acq_rel);
             client.close(io);
         };
     }
@@ -136,7 +277,9 @@ pub fn main(init: std.process.Init) !void {
 
 fn parsePort(s: ?[]const u8) ?u16 {
     const v = s orelse return null;
-    return std.fmt.parseInt(u16, v, 10) catch null;
+    const p = std.fmt.parseInt(u16, v, 10) catch return null;
+    if (p == 0) return null;
+    return p;
 }
 
 fn fatal(comptime msg: []const u8) noreturn {
@@ -175,11 +318,11 @@ const Client = union(enum) {
         }
     }
 
-    /// Half-close the send side (plaintext) — TLS sends close_notify on deinit.
+    /// Half-close the send side (plaintext TCP FIN or TLS close_notify + FIN).
     fn shutdownSend(self: Client, io: std.Io) void {
         switch (self) {
             .plain => |stream| stream.shutdown(io, .send) catch {},
-            .secure => {},
+            .secure => |session| session.shutdownSend(io),
         }
     }
 
@@ -191,66 +334,101 @@ const Client = union(enum) {
     }
 };
 
+/// Per-connection working buffers allocated on the heap so worker thread stack
+/// frames remain tiny even on 128 KiB musl/Alpine stacks.
+const ConnBufs = struct {
+    head_buf: [HEAD_BUF_SIZE]u8 = undefined,
+    carryover_buf: [HEAD_BUF_SIZE]u8 = undefined,
+    header_storage: [MAX_HEADERS]http.Header = undefined,
+    body_buf: [BODY_BUF_SIZE]u8 = undefined,
+};
+
 /// Proxy one client connection. In a non-WAF build this is a transparent
 /// bidirectional pump. In a -Dwaf build it is an HTTP/1.1 request loop: every
 /// request on the connection (not just the first) is inspected through the WAF's
 /// request phases, and every origin response through the response phases, so
-/// keep-alive follow-ups cannot bypass the WAF. When a message is framed in a
-/// way we cannot delimit (chunked, close-delimited, oversize, upgrade), we
-/// forward what we have and fall back to a transparent pump for the remainder.
-fn handleConn(io: std.Io, raw_client: net.Stream) void {
+/// keep-alive follow-ups cannot bypass the WAF.
+fn handleConn(gpa: std.mem.Allocator, io: std.Io, raw_client: net.Stream) void {
+    defer _ = active_connections.fetchSub(1, .acq_rel);
     defer raw_client.close(io);
-    const upstream = upstream_addr.connect(io, .{ .mode = .stream }) catch return;
-    defer upstream.close(io);
+    configureSocket(raw_client);
 
     // The real client IP/port must come from the raw socket, before any TLS wrap.
     var address_buf: [64]u8 = undefined;
     const peer: ?Peer = if (build_options.has_waf) peerAddress(raw_client, &address_buf) else null;
 
     // Terminate TLS when a cert is configured, else serve plaintext. A failed
-    // handshake drops the connection.
+    // handshake drops the connection before opening any upstream socket.
     const client: Client = if (tls_active)
-        .{ .secure = tls_hook.accept(io, raw_client) orelse return }
+        .{ .secure = tls_hook.accept(gpa, io, raw_client) orelse return }
     else
         .{ .plain = raw_client };
     defer client.deinit(io);
 
     if (!build_options.has_waf) {
-        pumpBoth(io, client, upstream);
+        const upstream = upstream_addr.connect(io, .{ .mode = .stream }) catch return;
+        defer upstream.close(io);
+        configureSocket(upstream);
+        pumpBoth(gpa, io, client, upstream);
         return;
     }
 
     const client_address = if (peer) |p| p.address else "127.0.0.1";
     const client_port: u16 = if (peer) |p| p.port else 1;
 
-    // One head buffer, header table, and body buffer, reused for the request and
-    // then the response of each exchange (the request is forwarded before the
-    // response is read), keeping per-connection stack flat.
-    var head_buf: [HEAD_BUF_SIZE]u8 = undefined;
-    var header_storage: [MAX_HEADERS]http.Header = undefined;
-    var body_buf: [HEAD_BUF_SIZE + BODY_CAP]u8 = undefined;
+    const bufs = gpa.create(ConnBufs) catch return;
+    defer gpa.destroy(bufs);
 
-    while (true) switch (handleExchange(io, client, upstream, peer, client_address, client_port, &head_buf, &header_storage, &body_buf)) {
+    var carryover = body_spool.Carryover{ .buf = &bufs.carryover_buf };
+    var upstream_opt: ?net.Stream = null;
+    defer if (upstream_opt) |up| up.close(io);
+
+    while (true) switch (handleExchange(
+        gpa,
+        io,
+        client,
+        &upstream_opt,
+        peer,
+        client_address,
+        client_port,
+        &bufs.head_buf,
+        &bufs.header_storage,
+        &bufs.body_buf,
+        &carryover,
+    )) {
         .keep_alive => continue,
         .close => return,
-        .stream => return pumpBoth(io, client, upstream),
+        .stream => {
+            const up = upstream_opt orelse return;
+            pumpBoth(gpa, io, client, up);
+            return;
+        },
     };
+}
+
+fn ensureUpstream(io: std.Io, upstream_opt: *?net.Stream) ?net.Stream {
+    if (upstream_opt.*) |up| return up;
+    const up = upstream_addr.connect(io, .{ .mode = .stream }) catch return null;
+    configureSocket(up);
+    upstream_opt.* = up;
+    return up;
 }
 
 /// Pump both directions concurrently until each side closes. The client side may
 /// be plaintext or TLS; the upstream side is always plaintext.
-fn pumpBoth(io: std.Io, client: Client, upstream: net.Stream) void {
+fn pumpBoth(gpa: std.mem.Allocator, io: std.Io, client: Client, upstream: net.Stream) void {
     var group: std.Io.Group = .init;
     defer group.cancel(io);
-    group.async(io, pumpClientToUpstream, .{ io, client, upstream });
-    pumpUpstreamToClient(io, upstream, client);
+    group.async(io, pumpClientToUpstream, .{ gpa, io, client, upstream });
+    pumpUpstreamToClient(gpa, io, upstream, client);
     group.await(io) catch {};
 }
 
-fn pumpUpstreamToClient(io: std.Io, upstream: net.Stream, client: Client) void {
-    var buf: [BUF_SIZE]u8 = undefined;
+fn pumpUpstreamToClient(gpa: std.mem.Allocator, io: std.Io, upstream: net.Stream, client: Client) void {
+    const buf = gpa.alloc(u8, BUF_SIZE) catch return;
+    defer gpa.free(buf);
     while (true) {
-        var vec: [1][]u8 = .{&buf};
+        var vec: [1][]u8 = .{buf};
         const n = upstream.read(io, &vec) catch return;
         if (n == 0) {
             client.shutdownSend(io);
@@ -260,11 +438,12 @@ fn pumpUpstreamToClient(io: std.Io, upstream: net.Stream, client: Client) void {
     }
 }
 
-fn pumpClientToUpstream(io: std.Io, client: Client, upstream: net.Stream) void {
-    var buf: [BUF_SIZE]u8 = undefined;
+fn pumpClientToUpstream(gpa: std.mem.Allocator, io: std.Io, client: Client, upstream: net.Stream) void {
+    const buf = gpa.alloc(u8, BUF_SIZE) catch return;
+    defer gpa.free(buf);
     var out = upstream.writer(io, &.{});
     while (true) {
-        const n = client.readSome(io, &buf);
+        const n = client.readSome(io, buf);
         if (n == 0) {
             upstream.shutdown(io, .send) catch {};
             return;
@@ -278,34 +457,42 @@ const Exchange = enum {
     keep_alive,
     /// The connection is done (EOF, a `Connection: close`, or a block).
     close,
-    /// This message could not be delimited (chunked/close-framed/oversize/
-    /// upgrade); forward the remainder as a transparent pump.
+    /// Verified 101 Switching Protocols upgrade or opt-in over-limit request stream.
     stream,
 };
 
 /// Handle one request/response exchange with a fresh WAF transaction. Buffers
 /// are borrowed from the caller and reused across exchanges.
 fn handleExchange(
+    gpa: std.mem.Allocator,
     io: std.Io,
     client: Client,
-    upstream: net.Stream,
+    upstream_opt: *?net.Stream,
     peer: ?Peer,
     client_address: []const u8,
     client_port: u16,
     head_buf: []u8,
     storage: []http.Header,
     body_buf: []u8,
+    carryover: *body_spool.Carryover,
 ) Exchange {
     var inspector = waf_engine.Inspector.begin(client_address, client_port);
     defer inspector.deinit();
 
     // --- request ---
-    const req_prefix = readRequestHead(io, client, head_buf, storage);
-    if (req_prefix.bytes.len == 0) return .close; // clean EOF between requests
-    const req_head = req_prefix.head orelse {
-        _ = forwardAll(io, upstream, req_prefix.bytes);
-        return .stream; // unparsable head — forward transparently
+    const req_prefix = switch (readRequestHead(io, client, head_buf, storage, carryover)) {
+        .ok => |ok| ok,
+        .eof => return .close,
+        .malformed => {
+            sendBadRequest(io, client);
+            return .close;
+        },
+        .headers_too_large => {
+            sendErrorStatus(io, client, 431);
+            return .close;
+        },
     };
+    const req_head = req_prefix.head;
 
     const ClientSourceCtx = struct {
         io: std.Io,
@@ -321,300 +508,644 @@ fn handleExchange(
     var spooled_opt: ?body_spool.SpooledBody = null;
     defer if (spooled_opt) |*sb| sb.deinit();
 
-    var req_body_buffered = false;
-    var req_streams = isUpgrade(req_head);
-    if (!req_streams) {
-        switch (body_spool.readRequestBody(io, source, req_head, req_prefix.bytes, body_buf, spool_config, &spool_metrics)) {
-            .ready => |sb| {
-                spooled_opt = sb;
-                req_body_buffered = true;
-            },
-            .over_limit => {
-                sendPayloadTooLarge(io, client);
-                return .close;
-            },
-            .bad_request => {
-                sendBadRequest(io, client);
-                return .close;
-            },
-            .passthrough_stream => |maybe_sb| {
-                if (maybe_sb) |sb| spooled_opt = sb;
-                req_streams = true;
-            },
-            .io_error => return .close,
-        }
+    var req_streams = false;
+    switch (body_spool.readRequestBodyWithCarryover(io, source, req_head, req_prefix.bytes, body_buf, spool_config, &spool_metrics, carryover)) {
+        .ready => |sb| {
+            spooled_opt = sb;
+        },
+        .over_limit => {
+            sendPayloadTooLarge(io, client);
+            return .close;
+        },
+        .bad_request => {
+            sendBadRequest(io, client);
+            return .close;
+        },
+        .passthrough_stream => |maybe_sb| {
+            if (maybe_sb) |sb| spooled_opt = sb;
+            req_streams = true;
+        },
+        .io_error => {
+            sendErrorStatus(io, client, 500);
+            return .close;
+        },
     }
 
     if (spooled_opt) |*sb| {
         if (!req_streams) {
             const infected = if (sb.decodedLen() > 0)
-                body_spool.scanBody(io, sb, &spool_metrics) catch return .close
+                body_spool.scanBody(io, sb, &spool_metrics) catch {
+                    sendErrorStatus(io, client, 500);
+                    return .close;
+                }
             else
                 false;
             if (infected) {
                 sendForbidden(io, client);
                 return .close;
             }
-        }
-        const waf_blocked = switch (sb.storage) {
-            .in_memory => |m| inspector.inspectRequest(req_head, m.decoded),
-            .spooled => |*s| inspector.inspectSpooledRequest(req_head, s.decodedPath()),
-        };
-        if (waf_blocked) {
-            sendForbidden(io, client);
-            return .close;
+            const decision = switch (sb.storage) {
+                .in_memory => |m| inspector.inspectRequest(req_head, m.decoded),
+                .spooled => |*s| inspector.inspectSpooledRequest(io, req_head, s.decodedPath()),
+            };
+            if (decision.blocked) {
+                sendErrorStatus(io, client, decision.status);
+                return .close;
+            }
+        } else {
+            const decision = inspector.inspectRequest(req_head, &.{});
+            if (decision.blocked) {
+                sendErrorStatus(io, client, decision.status);
+                return .close;
+            }
         }
     } else {
-        if (inspector.inspectRequest(req_head, &.{})) {
-            sendForbidden(io, client);
+        const decision = inspector.inspectRequest(req_head, &.{});
+        if (decision.blocked) {
+            sendErrorStatus(io, client, decision.status);
             return .close;
         }
     }
 
     // Snapshot what we need from the request head before its buffers are reused.
-    const req_wants_close = wantsClose(req_head.header("connection"), req_head.version);
-    req_streams = req_streams or (!req_body_buffered and requestHasBody(req_head));
+    const req_wants_close = wantsCloseHeaders(req_head.headers, req_head.version);
+    const req_is_head = std.ascii.eqlIgnoreCase(req_head.method, "HEAD");
+    const req_is_upgrade = isUpgrade(req_head);
 
-    {
-        var out = upstream.writer(io, &.{});
-        if (spooled_opt) |*sb| {
-            // Forward head (with clean X-Forwarded-* headers) followed by exact wire body bytes.
-            forwardRequest(&out.interface, req_prefix.bytes[0..req_head.head_len], req_head, peer) catch return .close;
-            sb.writeWireTo(&out.interface) catch return .close;
-        } else {
-            forwardRequest(&out.interface, req_prefix.bytes, req_head, peer) catch return .close;
-        }
-    }
-    if (req_streams) return .stream; // upgrade or opt-in over-limit stream: pump the rest
-
-    // --- response (reuses head_buf / storage / body_buf) ---
-    const resp_prefix = readResponseHead(io, upstream, head_buf, storage);
-    const resp_head = resp_prefix.head orelse {
-        _ = client.writeAll(io, resp_prefix.bytes);
-        return .stream;
+    // Lazily connect to upstream only AFTER WAF/malware inspection approves.
+    const upstream = ensureUpstream(io, upstream_opt) orelse {
+        sendBadGateway(io, client);
+        return .close;
     };
 
-    var resp_forward: []const u8 = resp_prefix.bytes;
-    var resp_body: []const u8 = &.{};
-    var resp_delimited = false;
-    if (readResponseBody(io, upstream, resp_head, resp_prefix.bytes, body_buf)) |buffered| {
-        resp_forward = buffered.forward;
-        resp_body = buffered.body;
-        resp_delimited = true;
-    } else if (responseIsBodyless(resp_head)) {
-        resp_delimited = true; // 204/304/1xx or Content-Length: 0 — head is all
+    {
+        var write_buf: [WRITE_BUF_SIZE]u8 = undefined;
+        var out = upstream.writer(io, &write_buf);
+        if (spooled_opt) |*sb| {
+            // Forward head (with clean X-Forwarded-* headers) followed by exact wire body bytes.
+            forwardRequest(&out.interface, req_prefix.bytes[0..req_head.head_len], req_head, peer, tls_active) catch return .close;
+            sb.writeWireTo(&out.interface) catch return .close;
+        } else {
+            forwardRequest(&out.interface, req_prefix.bytes, req_head, peer, tls_active) catch return .close;
+        }
+        out.interface.flush() catch return .close;
+    }
+    if (req_streams) return .stream; // opt-in over-limit stream: pump the rest
+
+    // --- response (reuses head_buf / storage / body_buf) ---
+    // Loop over interim 1xx responses (100 Continue, 103 Early Hints, etc.).
+    var resp_prefix: RespHeadOk = undefined;
+    var interim_count: usize = 0;
+    var resp_initial_filled: usize = 0;
+    while (true) {
+        resp_prefix = switch (readResponseHeadWithPrefix(io, upstream, head_buf, resp_initial_filled, storage)) {
+            .ok => |ok| ok,
+            .eof, .malformed, .headers_too_large => {
+                sendBadGateway(io, client);
+                return .close;
+            },
+        };
+        resp_initial_filled = 0;
+        if (resp_prefix.head.status == 101) {
+            // Only switch to bidirectional tunnel when client requested Upgrade
+            // AND upstream confirmed 101 Switching Protocols.
+            const decision = inspector.inspectResponse(resp_prefix.head, &.{});
+            if (decision.blocked) {
+                sendErrorStatus(io, client, decision.status);
+                return .close;
+            }
+            if (!client.writeAll(io, resp_prefix.bytes)) return .close;
+            if (req_is_upgrade) return .stream;
+            return .close;
+        }
+        if (resp_prefix.head.status >= 100 and resp_prefix.head.status < 200) {
+            interim_count += 1;
+            if (interim_count > MAX_INTERIM_RESPONSES) {
+                sendBadGateway(io, client);
+                return .close;
+            }
+            const head_len = resp_prefix.head.head_len;
+            if (!client.writeAll(io, resp_prefix.bytes[0..head_len])) return .close;
+            if (resp_prefix.bytes.len > head_len) {
+                const rem = resp_prefix.bytes.len - head_len;
+                std.mem.copyForwards(u8, head_buf[0..rem], resp_prefix.bytes[head_len..]);
+                resp_initial_filled = rem;
+            }
+            continue;
+        }
+        break;
     }
 
-    if (inspector.inspectResponse(resp_head, resp_body)) {
-        sendForbidden(io, client);
-        return .close;
+    const resp_head = resp_prefix.head;
+    const resp_wants_close = wantsCloseHeaders(resp_head.headers, resp_head.version);
+    const resp_framing = classifyResponseFraming(resp_head, req_is_head);
+
+    switch (resp_framing) {
+        .invalid => {
+            sendBadGateway(io, client);
+            return .close;
+        },
+        .none => {
+            const decision = inspector.inspectResponse(resp_head, &.{});
+            if (decision.blocked) {
+                sendErrorStatus(io, client, decision.status);
+                return .close;
+            }
+            if (!client.writeAll(io, resp_prefix.bytes[0..resp_head.head_len])) return .close;
+            if (req_wants_close or resp_wants_close) return .close;
+            return .keep_alive;
+        },
+        .content_length => |cl| {
+            const buffered = readResponseBody(io, upstream, resp_head, resp_prefix.bytes, cl, body_buf);
+            switch (buffered) {
+                .ok => |b| {
+                    const decision = inspector.inspectResponse(resp_head, b.body);
+                    if (decision.blocked) {
+                        sendErrorStatus(io, client, decision.status);
+                        return .close;
+                    }
+                    if (!client.writeAll(io, b.forward)) return .close;
+                    if (req_wants_close or resp_wants_close) return .close;
+                    return .keep_alive;
+                },
+                .truncated => {
+                    sendBadGateway(io, client);
+                    return .close;
+                },
+                .too_large => {
+                    // Inspect response headers, forward prefix, then stream EXACT
+                    // remaining Content-Length bytes upstream->client ONLY (never
+                    // pumpBoth, so follow-up keep-alive requests cannot bypass WAF).
+                    const decision = inspector.inspectResponse(resp_head, &.{});
+                    if (decision.blocked) {
+                        sendErrorStatus(io, client, decision.status);
+                        return .close;
+                    }
+                    const prefix_body_len = resp_prefix.bytes.len - resp_head.head_len;
+                    const take_prefix = @min(@as(u64, prefix_body_len), cl);
+                    const initial_send_len = resp_head.head_len + @as(usize, @intCast(take_prefix));
+                    if (!client.writeAll(io, resp_prefix.bytes[0..initial_send_len])) return .close;
+                    const remaining = cl - take_prefix;
+                    if (!streamExactBytes(gpa, io, upstream, client, remaining)) return .close;
+                    if (req_wants_close or resp_wants_close) return .close;
+                    return .keep_alive;
+                },
+            }
+        },
+        .chunked => {
+            // Inspect response headers, forward head, then stream-delimit chunked
+            // body upstream->client ONLY so follow-up keep-alive requests remain
+            // inside the WAF inspection loop.
+            const decision = inspector.inspectResponse(resp_head, &.{});
+            if (decision.blocked) {
+                sendErrorStatus(io, client, decision.status);
+                return .close;
+            }
+            if (!client.writeAll(io, resp_prefix.bytes[0..resp_head.head_len])) return .close;
+            const initial_body = resp_prefix.bytes[resp_head.head_len..];
+            if (!streamChunkedResponse(gpa, io, upstream, client, initial_body)) return .close;
+            if (req_wants_close or resp_wants_close) return .close;
+            return .keep_alive;
+        },
+        .close_delimited => {
+            // Close-delimited response (no CL, no TE): stream upstream->client
+            // ONLY until upstream EOF, then close — never allow client->upstream
+            // follow-ups to bypass the WAF.
+            const decision = inspector.inspectResponse(resp_head, &.{});
+            if (decision.blocked) {
+                sendErrorStatus(io, client, decision.status);
+                return .close;
+            }
+            if (!client.writeAll(io, resp_prefix.bytes)) return .close;
+            pumpUpstreamToClient(gpa, io, upstream, client);
+            return .close;
+        },
     }
-
-    const resp_wants_close = wantsClose(resp_head.header("connection"), resp_head.version);
-    if (!client.writeAll(io, resp_forward)) return .close;
-
-    if (!resp_delimited) return .stream; // chunked / close-framed body — pump the rest
-    if (req_wants_close or resp_wants_close) return .close;
-    return .keep_alive;
 }
 
-/// Write all of `bytes` to `stream`; returns false on a write error.
-fn forwardAll(io: std.Io, stream: net.Stream, bytes: []const u8) bool {
-    if (bytes.len == 0) return true;
-    var out = stream.writer(io, &.{});
-    out.interface.writeAll(bytes) catch return false;
+/// Stream exactly `remaining` bytes from `upstream` to `client`.
+fn streamExactBytes(gpa: std.mem.Allocator, io: std.Io, upstream: net.Stream, client: Client, remaining_in: u64) bool {
+    var remaining = remaining_in;
+    if (remaining == 0) return true;
+    const buf = gpa.alloc(u8, BUF_SIZE) catch return false;
+    defer gpa.free(buf);
+    while (remaining > 0) {
+        const want: usize = @intCast(@min(@as(u64, buf.len), remaining));
+        var vec: [1][]u8 = .{buf[0..want]};
+        const n = upstream.read(io, &vec) catch return false;
+        if (n == 0) return false;
+        if (!client.writeAll(io, buf[0..n])) return false;
+        remaining -= n;
+    }
     return true;
 }
 
-/// Whether the request declares a body (Content-Length > 0 or Transfer-Encoding).
-fn requestHasBody(head: http.RequestHead) bool {
-    if (contentLength(head)) |length| return length > 0;
-    return head.header("transfer-encoding") != null;
-}
+/// Stream-forward an HTTP/1.1 chunked response body from `upstream` to `client`
+/// while tracking RFC 9112 chunk boundaries so the caller knows exactly when
+/// the response ends and can keep inspecting subsequent keep-alive requests.
+fn streamChunkedResponse(gpa: std.mem.Allocator, io: std.Io, upstream: net.Stream, client: Client, initial: []const u8) bool {
+    const buf = gpa.alloc(u8, BUF_SIZE) catch return false;
+    defer gpa.free(buf);
 
-/// Whether the request is an HTTP upgrade (WebSocket etc.) — bytes after the
-/// head are an opaque tunnel, so we stop parsing and pump.
-fn isUpgrade(head: http.RequestHead) bool {
-    if (head.header("upgrade") != null) return true;
-    if (head.header("connection")) |value| return containsTokenIgnoreCase(value, "upgrade");
-    return false;
-}
+    const State = enum { size_line, chunk_data, chunk_crlf, trailers, done };
+    var state: State = .size_line;
+    var chunk_rem: u64 = 0;
+    var line_buf: [128]u8 = undefined;
+    var line_len: usize = 0;
+    var crlf_seen_cr: bool = false;
+    var trailer_cr: bool = false;
+    var trailer_line_len: usize = 0;
+    var trailer_total: usize = 0;
 
-/// A response that carries no body regardless of headers, so its head fully
-/// delimits it: 1xx, 204, and 304, or an explicit Content-Length of 0.
-fn responseIsBodyless(head: http.ResponseHead) bool {
-    if (head.status == 204 or head.status == 304 or (head.status >= 100 and head.status < 200)) return true;
-    if (contentLengthResponse(head)) |length| return length == 0;
-    return false;
-}
+    var init_off: usize = 0;
+    var pos: usize = 0;
+    var end: usize = 0;
 
-/// Resolve HTTP keep-alive: HTTP/1.1 persists unless `Connection: close`;
-/// HTTP/1.0 (and anything else) closes unless `Connection: keep-alive`.
-fn wantsClose(connection: ?[]const u8, version: []const u8) bool {
-    if (connection) |value| {
-        if (containsTokenIgnoreCase(value, "close")) return true;
-        if (containsTokenIgnoreCase(value, "keep-alive")) return false;
+    while (state != .done) {
+        if (pos == end) {
+            pos = 0;
+            end = 0;
+            if (init_off < initial.len) {
+                const take = @min(buf.len, initial.len - init_off);
+                @memcpy(buf[0..take], initial[init_off .. init_off + take]);
+                init_off += take;
+                end = take;
+            } else {
+                var vec: [1][]u8 = .{buf};
+                const n = upstream.read(io, &vec) catch return false;
+                if (n == 0) return false;
+                end = n;
+            }
+        }
+
+        const step_start = pos;
+        switch (state) {
+            .size_line => {
+                while (pos < end) {
+                    const b = buf[pos];
+                    pos += 1;
+                    if (b == '\n') {
+                        if (line_len == 0 or line_buf[line_len - 1] != '\r') return false;
+                        const raw = line_buf[0 .. line_len - 1];
+                        const semi = std.mem.indexOfScalar(u8, raw, ';') orelse raw.len;
+                        const hex_str = std.mem.trimEnd(u8, raw[0..semi], " \t");
+                        if (hex_str.len == 0) return false;
+                        for (hex_str) |c| if (!std.ascii.isHex(c)) return false;
+                        const sz = std.fmt.parseInt(u64, hex_str, 16) catch return false;
+                        line_len = 0;
+                        if (sz == 0) {
+                            state = .trailers;
+                            trailer_line_len = 0;
+                            trailer_cr = false;
+                        } else {
+                            chunk_rem = sz;
+                            state = .chunk_data;
+                        }
+                        break;
+                    }
+                    if (line_len >= line_buf.len) return false;
+                    line_buf[line_len] = b;
+                    line_len += 1;
+                }
+            },
+            .chunk_data => {
+                const avail = end - pos;
+                const take: usize = @intCast(@min(@as(u64, avail), chunk_rem));
+                pos += take;
+                chunk_rem -= take;
+                if (chunk_rem == 0) {
+                    crlf_seen_cr = false;
+                    state = .chunk_crlf;
+                }
+            },
+            .chunk_crlf => {
+                while (pos < end) {
+                    const b = buf[pos];
+                    pos += 1;
+                    if (!crlf_seen_cr) {
+                        if (b != '\r') return false;
+                        crlf_seen_cr = true;
+                    } else {
+                        if (b != '\n') return false;
+                        crlf_seen_cr = false;
+                        state = .size_line;
+                        break;
+                    }
+                }
+            },
+            .trailers => {
+                while (pos < end) {
+                    const b = buf[pos];
+                    pos += 1;
+                    trailer_total += 1;
+                    if (trailer_total > body_spool.max_trailer_bytes) return false;
+                    if (trailer_cr) {
+                        if (b != '\n') return false;
+                        if (trailer_line_len == 0) {
+                            state = .done;
+                            break;
+                        }
+                        trailer_line_len = 0;
+                        trailer_cr = false;
+                        continue;
+                    }
+                    if (b == '\r') {
+                        trailer_cr = true;
+                        continue;
+                    }
+                    if (b == '\n') return false;
+                    trailer_line_len += 1;
+                }
+            },
+            .done => break,
+        }
+
+        if (pos > step_start) {
+            if (!client.writeAll(io, buf[step_start..pos])) return false;
+        }
     }
+    return true;
+}
+
+/// Whether the request asks for an HTTP protocol upgrade (WebSocket etc.).
+fn isUpgrade(head: http.RequestHead) bool {
+    return head.header("upgrade") != null and hasConnectionToken(head.headers, "upgrade");
+}
+
+/// Whether any `Connection` header in `headers` contains `needle` as a
+/// comma-delimited token (case-insensitive, RFC 9110 §7.6.1).
+fn hasConnectionToken(headers: []const http.Header, needle: []const u8) bool {
+    for (headers) |h| {
+        if (!std.ascii.eqlIgnoreCase(h.name, "connection")) continue;
+        if (containsTokenIgnoreCase(h.value, needle)) return true;
+    }
+    return false;
+}
+
+/// Resolve HTTP keep-alive across all `Connection` headers:
+/// HTTP/1.1 persists unless `Connection: close`;
+/// HTTP/1.0 (and anything else) closes unless `Connection: keep-alive`.
+fn wantsCloseHeaders(headers: []const http.Header, version: []const u8) bool {
+    if (hasConnectionToken(headers, "close")) return true;
+    if (hasConnectionToken(headers, "keep-alive")) return false;
     return !std.mem.eql(u8, version, "HTTP/1.1");
 }
 
-/// Case-insensitive substring search (for short header values).
+/// Exact comma-separated token match (trimmed of OWS), case-insensitive.
+/// Prevents false positives like matching `"close"` inside `"x-disclose"`.
 fn containsTokenIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0 or needle.len > haystack.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    if (needle.len == 0) return false;
+    var parts = std.mem.splitScalar(u8, haystack, ',');
+    while (parts.next()) |raw| {
+        const tok = std.mem.trim(u8, raw, " \t");
+        if (std.ascii.eqlIgnoreCase(tok, needle)) return true;
     }
     return false;
 }
 
-const HeadPrefix = struct {
-    /// The bytes read from the client so far (the head, plus any body prefix
-    /// that arrived in the same read). Already destined for the upstream.
+const ReqHeadOk = struct {
     bytes: []u8,
-    /// The parsed request head, or null if EOF/oversize/malformed intervened
-    /// (in which case the bytes are forwarded transparently).
-    head: ?http.RequestHead,
+    head: http.RequestHead,
 };
 
-/// Read from `client` until the HTTP request head is complete, parsing it. On
-/// a malformed head, an oversize head, or EOF-before-head, returns the bytes
-/// read with a null head so the caller forwards them transparently.
-fn readRequestHead(io: std.Io, client: Client, buf: []u8, storage: []http.Header) HeadPrefix {
-    var filled: usize = 0;
-    while (filled < buf.len) {
-        if (http.parse(buf[0..filled], storage)) |maybe_head| {
-            if (maybe_head) |head| return .{ .bytes = buf[0..filled], .head = head };
-        } else |_| {
-            return .{ .bytes = buf[0..filled], .head = null }; // malformed
+const ReqHeadResult = union(enum) {
+    ok: ReqHeadOk,
+    eof,
+    malformed,
+    headers_too_large,
+};
+
+/// Read from `client` (starting with any pipelined `carryover` bytes) until the
+/// HTTP request head is complete, using an incremental `\r\n\r\n` scan so
+/// parsing is O(N) and a full-buffer single read is always parsed.
+fn readRequestHead(
+    io: std.Io,
+    client: Client,
+    buf: []u8,
+    storage: []http.Header,
+    carryover: *body_spool.Carryover,
+) ReqHeadResult {
+    const ClientReader = struct {
+        io: std.Io,
+        client: Client,
+        fn read(ctx: *anyopaque, out: []u8) usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.client.readSome(self.io, out);
         }
-        const n = client.readSome(io, buf[filled..]);
-        if (n == 0) return .{ .bytes = buf[0..filled], .head = null }; // EOF before head
+    };
+    var reader_ctx = ClientReader{ .io = io, .client = client };
+    return readRequestHeadFromSource(
+        .{ .context = &reader_ctx, .readFn = ClientReader.read },
+        buf,
+        storage,
+        carryover,
+    );
+}
+
+fn readRequestHeadFromSource(
+    source: body_spool.ByteSource,
+    buf: []u8,
+    storage: []http.Header,
+    carryover: *body_spool.Carryover,
+) ReqHeadResult {
+    var filled: usize = 0;
+    if (carryover.len > 0) {
+        const copy_len = @min(carryover.len, buf.len);
+        @memcpy(buf[0..copy_len], carryover.buf[0..copy_len]);
+        filled = copy_len;
+        if (carryover.len > copy_len) {
+            const rem = carryover.len - copy_len;
+            std.mem.copyForwards(u8, carryover.buf[0..rem], carryover.buf[copy_len..carryover.len]);
+            carryover.len = rem;
+        } else {
+            carryover.len = 0;
+        }
+    }
+
+    var scan_from: usize = 0;
+    while (true) {
+        if (filled >= 4) {
+            if (std.mem.indexOfPos(u8, buf[0..filled], scan_from, "\r\n\r\n") != null) {
+                if (http.parse(buf[0..filled], storage)) |maybe_head| {
+                    if (maybe_head) |head| return .{ .ok = .{ .bytes = buf[0..filled], .head = head } };
+                } else |_| {
+                    return .malformed;
+                }
+            }
+            scan_from = filled - 3;
+        }
+        if (filled == buf.len) return .headers_too_large;
+        const n = source.read(buf[filled..]);
+        if (n == 0) {
+            if (filled == 0) return .eof;
+            return .malformed;
+        }
         filled += n;
     }
-    return .{ .bytes = buf[0..filled], .head = null }; // head larger than the buffer
+}
+
+const RespHeadOk = struct {
+    bytes: []u8,
+    head: http.ResponseHead,
+};
+
+const RespHeadResult = union(enum) {
+    ok: RespHeadOk,
+    eof,
+    malformed,
+    headers_too_large,
+};
+
+fn readResponseHeadWithPrefix(
+    io: std.Io,
+    upstream: net.Stream,
+    buf: []u8,
+    initial_filled: usize,
+    storage: []http.Header,
+) RespHeadResult {
+    var filled: usize = initial_filled;
+    var scan_from: usize = 0;
+    while (true) {
+        if (filled >= 4) {
+            if (std.mem.indexOfPos(u8, buf[0..filled], scan_from, "\r\n\r\n") != null) {
+                if (http.parseResponse(buf[0..filled], storage)) |maybe_head| {
+                    if (maybe_head) |head| return .{ .ok = .{ .bytes = buf[0..filled], .head = head } };
+                } else |_| {
+                    return .malformed;
+                }
+            }
+            scan_from = filled - 3;
+        }
+        if (filled == buf.len) return .headers_too_large;
+        var vec: [1][]u8 = .{buf[filled..]};
+        const n = upstream.read(io, &vec) catch return .eof;
+        if (n == 0) {
+            if (filled == 0) return .eof;
+            return .malformed;
+        }
+        filled += n;
+    }
+}
+
+const ResponseFraming = union(enum) {
+    none,
+    content_length: u64,
+    chunked,
+    close_delimited,
+    invalid,
+};
+
+fn parseStrictDecimalU64(raw: []const u8) ?u64 {
+    if (raw.len == 0) return null;
+    for (raw) |c| {
+        if (c < '0' or c > '9') return null;
+    }
+    return std.fmt.parseInt(u64, raw, 10) catch null;
+}
+
+/// Strictly classify an origin HTTP response's body framing per RFC 9112 §6.3.
+fn classifyResponseFraming(head: http.ResponseHead, req_is_head: bool) ResponseFraming {
+    if (req_is_head or head.status == 204 or head.status == 304 or (head.status >= 100 and head.status < 200)) {
+        return .none;
+    }
+
+    var te_count: usize = 0;
+    var cl_count: usize = 0;
+    var first_cl: ?u64 = null;
+
+    for (head.headers) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "transfer-encoding")) {
+            te_count += 1;
+            if (te_count > 1) return .invalid;
+            const trimmed = std.mem.trim(u8, h.value, " \t");
+            if (!std.ascii.eqlIgnoreCase(trimmed, "chunked")) return .invalid;
+        } else if (std.ascii.eqlIgnoreCase(h.name, "content-length")) {
+            cl_count += 1;
+            const parsed = parseStrictDecimalU64(std.mem.trim(u8, h.value, " \t")) orelse return .invalid;
+            if (first_cl) |prev| {
+                if (prev != parsed) return .invalid;
+            } else {
+                first_cl = parsed;
+            }
+        }
+    }
+
+    if (te_count > 0 and cl_count > 0) return .invalid;
+    if (te_count > 0) return .chunked;
+    if (cl_count > 0) {
+        const cl = first_cl orelse return .invalid;
+        if (cl == 0) return .none;
+        return .{ .content_length = cl };
+    }
+    return .close_delimited;
 }
 
 const Buffered = struct {
-    /// The head plus the full body, contiguous — forward this to the upstream.
+    /// The head plus the full body, contiguous — forward this to the client.
     forward: []const u8,
-    /// Just the body portion — feed this to the WAF's request-body phase.
+    /// Just the body portion — feed this to the WAF's response-body phase.
     body: []const u8,
 };
 
-/// Buffer the request body (bounded by Content-Length and `buf`) so the WAF can
-/// inspect phase 2, returning the head+body to forward and the body to inspect.
-/// Returns null when there is no declared body or it is too large to buffer, in
-/// which case the caller forwards `prefix_bytes` and streams the body uninspected.
-fn readBody(io: std.Io, client: Client, head: http.RequestHead, prefix_bytes: []const u8, buf: []u8) ?Buffered {
-    const content_length = contentLength(head) orelse return null;
-    if (content_length == 0) return null;
-    const wire_total = head.head_len + content_length;
-    if (wire_total > buf.len) return null; // too large — stream it uninspected
-
-    @memcpy(buf[0..prefix_bytes.len], prefix_bytes);
-    var filled = prefix_bytes.len;
-    while (filled < wire_total) {
-        const n = client.readSome(io, buf[filled..wire_total]);
-        if (n == 0) break; // client closed early — inspect what we have
-        filled += n;
-    }
-    return .{ .forward = buf[0..filled], .body = buf[head.head_len..filled] };
-}
-
-fn contentLength(head: http.RequestHead) ?usize {
-    const value = head.header("content-length") orelse return null;
-    return std.fmt.parseInt(usize, std.mem.trim(u8, value, " \t"), 10) catch null;
-}
-
-const ResponsePrefix = struct {
-    /// The response bytes read so far (head, plus any body prefix in the same
-    /// read), destined for the client.
-    bytes: []u8,
-    /// The parsed response head, or null on EOF/oversize/malformed (bytes are
-    /// then forwarded transparently).
-    head: ?http.ResponseHead,
+const ResponseBodyResult = union(enum) {
+    ok: Buffered,
+    too_large,
+    truncated,
 };
 
-/// Read from `upstream` until the HTTP response head is complete, parsing it.
-/// Mirrors `readRequestHead` for the origin→client direction.
-fn readResponseHead(io: std.Io, upstream: net.Stream, buf: []u8, storage: []http.Header) ResponsePrefix {
-    var filled: usize = 0;
-    while (filled < buf.len) {
-        if (http.parseResponse(buf[0..filled], storage)) |maybe_head| {
-            if (maybe_head) |head| return .{ .bytes = buf[0..filled], .head = head };
-        } else |_| {
-            return .{ .bytes = buf[0..filled], .head = null }; // malformed
-        }
-        var vec: [1][]u8 = .{buf[filled..]};
-        const n = upstream.read(io, &vec) catch return .{ .bytes = buf[0..filled], .head = null };
-        if (n == 0) return .{ .bytes = buf[0..filled], .head = null }; // EOF before head
-        filled += n;
-    }
-    return .{ .bytes = buf[0..filled], .head = null }; // head larger than the buffer
-}
-
-/// Buffer the response body (bounded by Content-Length and `buf`) so the WAF can
-/// inspect phase 4. Returns null when there is no declared body or it is too
-/// large / not length-framed (chunked, close-delimited), in which case the
-/// caller forwards `prefix_bytes` and streams the body uninspected.
-fn readResponseBody(io: std.Io, upstream: net.Stream, head: http.ResponseHead, prefix_bytes: []const u8, buf: []u8) ?Buffered {
-    const content_length = contentLengthResponse(head) orelse return null;
-    if (content_length == 0) return null;
-    const wire_total = head.head_len + content_length;
-    if (wire_total > buf.len) return null; // too large — stream it uninspected
-
-    @memcpy(buf[0..prefix_bytes.len], prefix_bytes);
-    var filled = prefix_bytes.len;
+/// Buffer a Content-Length response body up to `buf.len` (overflow-safe) so the
+/// WAF can inspect Phase 4. Truncated upstream reads return `.truncated`.
+fn readResponseBody(
+    io: std.Io,
+    upstream: net.Stream,
+    head: http.ResponseHead,
+    prefix_bytes: []const u8,
+    content_length: u64,
+    buf: []u8,
+) ResponseBodyResult {
+    if (head.head_len > buf.len) return .too_large;
+    if (content_length > buf.len - head.head_len) return .too_large;
+    const wire_total: usize = head.head_len + @as(usize, @intCast(content_length));
+    const copy_len = @min(prefix_bytes.len, wire_total);
+    @memcpy(buf[0..copy_len], prefix_bytes[0..copy_len]);
+    var filled = copy_len;
     while (filled < wire_total) {
         var vec: [1][]u8 = .{buf[filled..wire_total]};
-        const n = upstream.read(io, &vec) catch break;
-        if (n == 0) break; // origin closed early — inspect what we have
+        const n = upstream.read(io, &vec) catch return .truncated;
+        if (n == 0) return .truncated;
         filled += n;
     }
-    return .{ .forward = buf[0..filled], .body = buf[head.head_len..filled] };
-}
-
-fn contentLengthResponse(head: http.ResponseHead) ?usize {
-    const value = head.header("content-length") orelse return null;
-    return std.fmt.parseInt(usize, std.mem.trim(u8, value, " \t"), 10) catch null;
+    return .{ .ok = .{ .forward = buf[0..filled], .body = buf[head.head_len..filled] } };
 }
 
 /// Forward the buffered request to the origin with `X-Forwarded-For` and
 /// `X-Forwarded-Proto` set to what this proxy observed.
 ///
-/// Any client-supplied forwarding headers are **dropped**, not appended to. The
-/// origin cannot tell which hop wrote which value in a comma-joined list, so
-/// appending would let a client prepend an address of its choosing and have the
-/// origin read it as the client address — spoofing whatever the origin does with
-/// it: rate limits, geo rules, audit records, allowlists. The proxy is the only
-/// party that knows who actually connected, so its observation replaces the
-/// claim rather than joining it.
-///
-/// This proxy does not (yet) support being deployed behind another trusted
-/// proxy. Doing that safely needs a configured list of trusted hops, and in its
-/// absence the safe behaviour is to trust nothing forwarded.
-///
-/// When the head could not be parsed or the peer is unknown, the bytes are
-/// forwarded verbatim — including any client XFF, since without a parsed head
-/// there is no reliable way to remove it. That combination cannot be reached
-/// from the inspection path, which requires a parsed head.
-fn forwardRequest(out: anytype, forward: []const u8, head: ?http.RequestHead, peer: ?Peer) !void {
-    if (head) |h| if (peer) |p| {
-        var xff_buffer: [96]u8 = undefined;
-        const xff = std.fmt.bufPrint(
-            &xff_buffer,
-            "X-Forwarded-For: {s}\r\nX-Forwarded-Proto: http\r\n",
-            .{p.address},
-        ) catch "";
-        if (xff.len != 0 and h.head_len >= 4 and h.head_len <= forward.len) {
+/// Any client-supplied forwarding headers are ALWAYS stripped whenever `head`
+/// is parsed, even if `peer` is unknown.
+fn forwardRequest(out: anytype, forward: []const u8, head: ?http.RequestHead, peer: ?Peer, is_tls: bool) !void {
+    if (head) |h| {
+        if (h.head_len >= 4 and h.head_len <= forward.len) {
             try writeHeadWithoutForwardingHeaders(out, forward[0..h.head_len]);
-            try out.writeAll(xff);
+            const proto = if (is_tls) "https" else "http";
+            if (peer) |p| {
+                var xff_buffer: [128]u8 = undefined;
+                const xff = std.fmt.bufPrint(
+                    &xff_buffer,
+                    "X-Forwarded-For: {s}\r\nX-Forwarded-Proto: {s}\r\n",
+                    .{ p.address, proto },
+                ) catch "";
+                if (xff.len != 0) try out.writeAll(xff);
+            } else {
+                try out.writeAll("X-Forwarded-Proto: ");
+                try out.writeAll(proto);
+                try out.writeAll("\r\n");
+            }
             try out.writeAll("\r\n"); // the head's terminating blank line
             try out.writeAll(forward[h.head_len..]);
             return;
         }
-    };
+    }
     try out.writeAll(forward);
 }
 
@@ -626,6 +1157,7 @@ const stripped_request_headers = [_][]const u8{
     "x-forwarded-host",
     "x-forwarded-port",
     "x-real-ip",
+    "forwarded",
 };
 
 /// Copy `head` (request line + headers, through its terminating blank line)
@@ -733,24 +1265,71 @@ fn sendPayloadTooLarge(io: std.Io, client: Client) void {
 }
 
 fn sendBadRequest(io: std.Io, client: Client) void {
-    const response =
-        "HTTP/1.1 400 Bad Request\r\n" ++
-        "Content-Type: text/plain\r\n" ++
-        "Content-Length: 12\r\n" ++
-        "Connection: close\r\n" ++
-        "\r\n" ++
-        "Bad Request\n";
+    sendErrorStatus(io, client, 400);
+}
+
+fn sendBadGateway(io: std.Io, client: Client) void {
+    sendErrorStatus(io, client, 502);
+}
+
+fn sendErrorStatus(io: std.Io, client: Client, status: u16) void {
+    const reason: []const u8 = switch (status) {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        413 => "Payload Too Large",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        else => "Forbidden",
+    };
+    var buf: [256]u8 = undefined;
+    const response = std.fmt.bufPrint(
+        &buf,
+        "HTTP/1.1 {d} {s}\r\nContent-Type: text/plain\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}\n",
+        .{ status, reason, reason.len + 1, reason },
+    ) catch return;
     _ = client.writeAll(io, response);
 }
 
 // ---- tests --------------------------------------------------------------
 
-test "parsePort accepts valid ports and rejects the rest" {
+test "parsePort accepts valid ports and rejects 0 and invalid inputs" {
     try std.testing.expectEqual(@as(?u16, 8080), parsePort("8080"));
     try std.testing.expectEqual(@as(?u16, 1), parsePort("1"));
+    try std.testing.expectEqual(@as(?u16, null), parsePort("0"));
     try std.testing.expectEqual(@as(?u16, null), parsePort(null));
     try std.testing.expectEqual(@as(?u16, null), parsePort("nope"));
     try std.testing.expectEqual(@as(?u16, null), parsePort("70000")); // > u16
+}
+
+test "parseCliSlice separates flags from positionals and rejects invalid TLS/unknown flags" {
+    const ok_args = [_][]const u8{ "--max-body-bytes", "1024", "8443", "127.0.0.1", "3000", "--max-connections", "128" };
+    const cfg = try parseCliSlice(&ok_args, false, false);
+    try std.testing.expectEqual(@as(u16, 8443), cfg.listen_port);
+    try std.testing.expectEqualStrings("127.0.0.1", cfg.up_host);
+    try std.testing.expectEqual(@as(u16, 3000), cfg.up_port);
+    try std.testing.expectEqual(@as(u64, 1024), cfg.max_body_bytes);
+    try std.testing.expectEqual(@as(u32, 128), cfg.max_connections);
+
+    // Passing --tls-cert without -Dtls must fail loudly instead of silently serving plaintext.
+    const tls_no_build = [_][]const u8{ "8443", "127.0.0.1", "3000", "--tls-cert", "/a.pem", "--tls-key", "/b.pem" };
+    try std.testing.expectError(error.TlsNotCompiledIn, parseCliSlice(&tls_no_build, false, false));
+
+    // Passing only --tls-cert without --tls-key must fail loudly.
+    const half_tls = [_][]const u8{ "8443", "127.0.0.1", "3000", "--tls-cert", "/a.pem" };
+    try std.testing.expectError(error.IncompleteTlsFlags, parseCliSlice(&half_tls, false, true));
+
+    // Unknown flags and missing flag values must fail loudly.
+    const unknown_flag = [_][]const u8{ "8443", "127.0.0.1", "3000", "--bogus" };
+    try std.testing.expectError(error.UnknownFlag, parseCliSlice(&unknown_flag, false, false));
+    const missing_val = [_][]const u8{ "8443", "127.0.0.1", "3000", "--spool-dir" };
+    try std.testing.expectError(error.MissingFlagValue, parseCliSlice(&missing_val, false, false));
 }
 
 test "IpAddress.parse yields the requested port for v4 and v6 literals" {
@@ -762,16 +1341,13 @@ test "IpAddress.parse yields the requested port for v4 and v6 literals" {
     if (net.IpAddress.parse("not-an-ip", 80)) |_| return error.ExpectedParseFailure else |_| {}
 }
 
-test "forwarding replaces client-supplied forwarding headers rather than appending" {
-    // A client that sends its own X-Forwarded-For is trying to tell the origin who
-    // it is. The origin cannot tell which hop wrote which entry of a comma-joined
-    // list, so appending would let the client's claim be read as the client address
-    // and spoof whatever depends on it: rate limits, geo rules, allowlists, audit.
+test "forwarding replaces client-supplied forwarding headers, strips Forwarded, and honors TLS proto" {
     const request =
         "GET /admin HTTP/1.1\r\n" ++
         "Host: example.com\r\n" ++
         "X-Forwarded-For: 10.0.0.1\r\n" ++
         "x-real-ip: 10.0.0.2\r\n" ++
+        "Forwarded: for=10.0.0.3;proto=https\r\n" ++
         "X-Forwarded-Proto: https\r\n" ++
         "User-Agent: curl/8.4.0\r\n" ++
         "\r\n";
@@ -781,27 +1357,29 @@ test "forwarding replaces client-supplied forwarding headers rather than appendi
 
     var buffer: [1024]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    try forwardRequest(&writer, request, head, .{ .address = "203.0.113.9", .port = 51234 });
+    try forwardRequest(&writer, request, head, .{ .address = "203.0.113.9", .port = 51234 }, false);
 
     const forwarded = writer.buffered();
-    // What the proxy observed is what the origin sees, exactly once.
     try std.testing.expect(std.mem.indexOf(u8, forwarded, "X-Forwarded-For: 203.0.113.9\r\n") != null);
     try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, forwarded, "10.0.0.1"));
     try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, forwarded, "10.0.0.2"));
-    // The client's protocol claim goes too: "https" from a plaintext hop is a lie
-    // the origin might use to decide a cookie is safe to set.
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, forwarded, "10.0.0.3"));
     try std.testing.expect(std.mem.indexOf(u8, forwarded, "X-Forwarded-Proto: http\r\n") != null);
     try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, forwarded, "https"));
-
-    // Everything else survives untouched, including the request line and the blank
-    // line that ends the head.
     try std.testing.expect(std.mem.startsWith(u8, forwarded, "GET /admin HTTP/1.1\r\n"));
     try std.testing.expect(std.mem.indexOf(u8, forwarded, "Host: example.com\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, forwarded, "User-Agent: curl/8.4.0\r\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, forwarded, "\r\n\r\n"));
-    // Exactly one blank line: a second would end the head early and turn the rest
-    // into a body the origin might parse as another request.
     try std.testing.expectEqual(@as(?usize, forwarded.len - 4), std.mem.indexOf(u8, forwarded, "\r\n\r\n"));
+
+    // TLS mode must emit X-Forwarded-Proto: https, and unknown peer must still strip spoofed headers.
+    var tls_buf: [1024]u8 = undefined;
+    var tls_writer = std.Io.Writer.fixed(&tls_buf);
+    try forwardRequest(&tls_writer, request, head, null, true);
+    const tls_out = tls_writer.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, tls_out, "X-Forwarded-Proto: https\r\n") != null);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, tls_out, "10.0.0.1"));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, tls_out, "Forwarded:"));
 }
 
 test "a body is forwarded unchanged, and a target containing a colon is not a header" {
@@ -817,12 +1395,62 @@ test "a body is forwarded unchanged, and a target containing a colon is not a he
 
     var buffer: [1024]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    try forwardRequest(&writer, request, head, .{ .address = "203.0.113.9", .port = 51234 });
+    try forwardRequest(&writer, request, head, .{ .address = "203.0.113.9", .port = 51234 }, false);
     const out = struct { items: []const u8 }{ .items = writer.buffered() };
 
-    // The request line survives even though it contains a colon, which a naive
-    // header split would treat as a header name and could strip.
     try std.testing.expect(std.mem.startsWith(u8, out.items, "POST /a:b?x=1 HTTP/1.1\r\n"));
     try std.testing.expect(std.mem.endsWith(u8, out.items, "\r\n\r\nhello"));
     try std.testing.expect(std.mem.indexOf(u8, out.items, "Content-Length: 5\r\n") != null);
+}
+
+test "readRequestHeadFromSource parses a head that fills the entire buffer on first read" {
+    var wire_buf: [64]u8 = undefined;
+    const req = "POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n";
+    @memcpy(wire_buf[0..req.len], req);
+    @memset(wire_buf[req.len..], 'Z');
+
+    const OneShot = struct {
+        data: []const u8,
+        done: bool = false,
+        fn read(ctx: *anyopaque, out: []u8) usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.done) return 0;
+            self.done = true;
+            const take = @min(out.len, self.data.len);
+            @memcpy(out[0..take], self.data[0..take]);
+            return take;
+        }
+    };
+    var src = OneShot{ .data = &wire_buf };
+    var head_buf: [64]u8 = undefined; // exact same size as first read!
+    var storage: [16]http.Header = undefined;
+    var co_buf: [64]u8 = undefined;
+    var carryover = body_spool.Carryover{ .buf = &co_buf };
+
+    const res = readRequestHeadFromSource(
+        .{ .context = &src, .readFn = OneShot.read },
+        &head_buf,
+        &storage,
+        &carryover,
+    );
+    switch (res) {
+        .ok => |ok| {
+            try std.testing.expectEqualStrings("POST", ok.head.method);
+            try std.testing.expectEqual(@as(usize, 64), ok.bytes.len);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "connection token matching and response framing classification" {
+    try std.testing.expect(!containsTokenIgnoreCase("x-disclose, keep-alive", "close"));
+    try std.testing.expect(containsTokenIgnoreCase("keep-alive, Close", "close"));
+
+    var storage: [16]http.Header = undefined;
+    const head_resp = (try http.parseResponse("HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n", &storage)).?;
+    try std.testing.expect(classifyResponseFraming(head_resp, true) == .none);
+    try std.testing.expectEqual(ResponseFraming{ .content_length = 500 }, classifyResponseFraming(head_resp, false));
+
+    const conflict_resp = (try http.parseResponse("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", &storage)).?;
+    try std.testing.expect(classifyResponseFraming(conflict_resp, false) == .invalid);
 }

@@ -15,8 +15,8 @@ pub const enabled = true;
 var cert_key: ?tls.config.CertKeyPair = null;
 
 /// Load the server certificate and private key from absolute PEM paths.
-pub fn init(io: std.Io, cert_path: []const u8, key_path: []const u8) bool {
-    const loaded = tls.config.CertKeyPair.fromFilePathAbsolute(std.heap.page_allocator, io, cert_path, key_path) catch return false;
+pub fn init(allocator: std.mem.Allocator, io: std.Io, cert_path: []const u8, key_path: []const u8) bool {
+    const loaded = tls.config.CertKeyPair.fromFilePathAbsolute(allocator, io, cert_path, key_path) catch return false;
     cert_key = loaded;
     return true;
 }
@@ -25,6 +25,10 @@ pub fn init(io: std.Io, cert_path: []const u8, key_path: []const u8) bool {
 /// self-referential pointers are stable: `conn` holds `&reader.interface` /
 /// `&writer.interface`, and those readers hold `&input_buf` / `&output_buf`.
 pub const Session = struct {
+    allocator: std.mem.Allocator,
+    raw_stream: net.Stream,
+    write_mutex: std.Io.Mutex = .init,
+    send_closed: bool = false,
     conn: tls.Connection,
     reader: net.Stream.Reader,
     writer: net.Stream.Writer,
@@ -38,34 +42,60 @@ pub const Session = struct {
     }
 
     /// Write all of `bytes` as plaintext (encrypted onto the wire); false on
-    /// error. Flush so the record reaches the socket immediately — otherwise a
-    /// final response (e.g. a WAF 403) would be lost when the connection closes.
+    /// error. Serialized with `shutdownSend` and `deinit` so concurrent pump
+    /// tasks cannot race on `self.writer`. Flush so the record reaches the
+    /// socket immediately — otherwise a final response (e.g. a WAF 403) would
+    /// be lost when the connection closes.
     pub fn writeAll(self: *Session, io: std.Io, bytes: []const u8) bool {
-        _ = io;
+        self.write_mutex.lockUncancelable(io);
+        defer self.write_mutex.unlock(io);
+        if (self.send_closed) return false;
         self.conn.writeAll(bytes) catch return false;
         self.writer.interface.flush() catch return false;
         return true;
     }
 
-    pub fn deinit(self: *Session, io: std.Io) void {
-        _ = io;
+    /// Half-close the TLS send direction: send TLS `close_notify`, flush the
+    /// encrypted alert onto the wire, and half-close the underlying TCP send
+    /// side so bidirectional pumps terminate cleanly instead of deadlocking.
+    pub fn shutdownSend(self: *Session, io: std.Io) void {
+        self.write_mutex.lockUncancelable(io);
+        defer self.write_mutex.unlock(io);
+        if (self.send_closed) return;
+        self.send_closed = true;
         self.conn.close() catch {};
-        std.heap.page_allocator.destroy(self);
+        self.writer.interface.flush() catch {};
+        self.raw_stream.shutdown(io, .send) catch {};
+    }
+
+    pub fn deinit(self: *Session, io: std.Io) void {
+        self.write_mutex.lockUncancelable(io);
+        if (!self.send_closed) {
+            self.send_closed = true;
+            self.conn.close() catch {};
+            self.writer.interface.flush() catch {};
+        }
+        self.write_mutex.unlock(io);
+        self.allocator.destroy(self);
     }
 };
 
 /// Perform the server-side handshake over `stream`. Returns null when TLS is
 /// unconfigured, allocation fails, or the handshake fails (caller drops the
 /// connection). The returned session owns the raw stream's read/write path.
-pub fn accept(io: std.Io, stream: net.Stream) ?*Session {
+pub fn accept(allocator: std.mem.Allocator, io: std.Io, stream: net.Stream) ?*Session {
     const key = if (cert_key) |*value| value else return null;
-    const self = std.heap.page_allocator.create(Session) catch return null;
+    const self = allocator.create(Session) catch return null;
+    self.allocator = allocator;
+    self.raw_stream = stream;
+    self.write_mutex = .init;
+    self.send_closed = false;
     self.reader = stream.reader(io, &self.input_buf);
     self.writer = stream.writer(io, &self.output_buf);
     self.conn = tls.server(&self.reader.interface, &self.writer.interface, .{
         .auth = key,
     }) catch {
-        std.heap.page_allocator.destroy(self);
+        allocator.destroy(self);
         return null;
     };
     return self;

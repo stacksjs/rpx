@@ -5,7 +5,12 @@
 const std = @import("std");
 const http = @import("http");
 
-pub fn init(_: std.Io, _: []const u8, _: []const u8) bool {
+pub const Decision = struct {
+    blocked: bool = false,
+    status: u16 = 403,
+};
+
+pub fn init(_: std.Io, _: []const u8, _: []const u8, _: []const u8, _: u64, _: []const u8, _: u16) bool {
     return false;
 }
 
@@ -17,15 +22,15 @@ pub const Inspector = struct {
 
     pub fn deinit(_: *Inspector) void {}
 
-    pub fn inspectRequest(_: *Inspector, _: http.RequestHead, _: []const u8) bool {
-        return false;
+    pub fn inspectRequest(_: *Inspector, _: http.RequestHead, _: []const u8) Decision {
+        return .{};
     }
 
-    pub fn inspectSpooledRequest(_: *Inspector, _: http.RequestHead, _: []const u8) bool {
-        return false;
+    pub fn inspectSpooledRequest(_: *Inspector, _: std.Io, _: http.RequestHead, _: []const u8) Decision {
+        return .{};
     }
 
-    pub fn inspectResponse(_: *Inspector, _: http.ResponseHead, _: []const u8) bool {
-        return false;
+    pub fn inspectResponse(_: *Inspector, _: http.ResponseHead, _: []const u8) Decision {
+        return .{};
     }
 };

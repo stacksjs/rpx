@@ -8,7 +8,7 @@ const net = std.Io.net;
 pub const enabled = false;
 
 /// Load a certificate/key pair. Always fails in the no-TLS build.
-pub fn init(_: std.Io, _: []const u8, _: []const u8) bool {
+pub fn init(_: std.mem.Allocator, _: std.Io, _: []const u8, _: []const u8) bool {
     return false;
 }
 
@@ -20,10 +20,11 @@ pub const Session = opaque {
     pub fn writeAll(_: *Session, _: std.Io, _: []const u8) bool {
         return false;
     }
+    pub fn shutdownSend(_: *Session, _: std.Io) void {}
     pub fn deinit(_: *Session, _: std.Io) void {}
 };
 
 /// Attempt a server-side TLS handshake over `stream`; always null (no TLS).
-pub fn accept(_: std.Io, _: net.Stream) ?*Session {
+pub fn accept(_: std.mem.Allocator, _: std.Io, _: net.Stream) ?*Session {
     return null;
 }
