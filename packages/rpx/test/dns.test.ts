@@ -1,11 +1,16 @@
 import { describe, expect, it } from 'bun:test'
+import * as fsp from 'node:fs/promises'
+import * as os from 'node:os'
+import * as path from 'node:path'
 import {
   devDomainsFromHosts,
+  getDnsStatePath,
+  loadDnsState,
   normalizeDevDomain,
   resolverBasenameForDomain,
   resolverBasenamesForDomains,
 } from '../src/dns-state'
-import { contentLooksLikeRpxResolver, DNS_PORT } from '../src/dns'
+import { buildDnsReplyForPacket, contentLooksLikeRpxResolver, DNS_PORT } from '../src/dns'
 
 describe('normalizeDevDomain', () => {
   it('accepts normal dev hostnames', () => {
@@ -17,6 +22,15 @@ describe('normalizeDevDomain', () => {
     expect(normalizeDevDomain('postline.localhost')).toBeNull()
     expect(normalizeDevDomain('localhost')).toBeNull()
     expect(normalizeDevDomain('127.0.0.1')).toBeNull()
+  })
+
+  it('rejects path-traversal dot sequences and invalid RFC 1123 labels', () => {
+    expect(normalizeDevDomain('...')).toBeNull()
+    expect(normalizeDevDomain('..')).toBeNull()
+    expect(normalizeDevDomain('foo..test')).toBeNull()
+    expect(normalizeDevDomain('-bad.test')).toBeNull()
+    expect(normalizeDevDomain('bad-.test')).toBeNull()
+    expect(resolverBasenameForDomain('...')).toBeNull()
   })
 })
 
@@ -91,5 +105,57 @@ describe('contentLooksLikeRpxResolver', () => {
   it('detects rpx resolver file shape', () => {
     expect(contentLooksLikeRpxResolver(`nameserver 127.0.0.1\nport ${DNS_PORT}\n`)).toBe(true)
     expect(contentLooksLikeRpxResolver('nameserver 1.1.1.1\n')).toBe(false)
+  })
+})
+
+describe('buildDnsReplyForPacket', () => {
+  function makeQuery(name: string, qtype: number, flags = 0x0100, id = 0x1234): Buffer {
+    const header = Buffer.alloc(12)
+    header.writeUInt16BE(id, 0)
+    header.writeUInt16BE(flags, 2)
+    header.writeUInt16BE(1, 4)
+    const parts: Buffer[] = [header]
+    for (const label of name.split('.')) {
+      parts.push(Buffer.from([label.length]), Buffer.from(label, 'ascii'))
+    }
+    parts.push(Buffer.from([0]), Buffer.from([0, qtype, 0, 1]))
+    return Buffer.concat(parts)
+  }
+
+  it('returns NOERROR NODATA (not NXDOMAIN) for HTTPS (65) queries on configured domains', () => {
+    const reply = buildDnsReplyForPacket(makeQuery('app.postline.test', 65), ['postline.test'])
+    expect(reply).not.toBeNull()
+    const flags = reply!.readUInt16BE(2)
+    const rcode = flags & 0x0F
+    const ancount = reply!.readUInt16BE(6)
+    expect(rcode).toBe(0) // NOERROR
+    expect(ancount).toBe(0) // NODATA
+    expect((flags & 0x0400) !== 0).toBe(true) // AA=1
+  })
+
+  it('returns NXDOMAIN for unconfigured domains and ignores malformed/response packets', () => {
+    const nx = buildDnsReplyForPacket(makeQuery('other.test', 1), ['postline.test'])
+    expect(nx!.readUInt16BE(2) & 0x0F).toBe(3) // NXDOMAIN
+
+    // Too short (<12 bytes)
+    expect(buildDnsReplyForPacket(Buffer.alloc(8), ['postline.test'])).toBeNull()
+    // QR=1 (response packet, not query)
+    expect(buildDnsReplyForPacket(makeQuery('postline.test', 1, 0x8100), ['postline.test'])).toBeNull()
+    // Reserved label type 0x40
+    const badLabel = Buffer.alloc(18)
+    badLabel.writeUInt16BE(1, 4)
+    badLabel[12] = 0x41
+    expect(buildDnsReplyForPacket(badLabel, ['postline.test'])).toBeNull()
+  })
+
+  it('returns null instead of throwing on corrupt dns-state.json', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'rpx-dns-state-'))
+    try {
+      await fsp.writeFile(getDnsStatePath(dir), '{truncated json', 'utf8')
+      expect(await loadDnsState(dir)).toBeNull()
+    }
+    finally {
+      await fsp.rm(dir, { recursive: true, force: true }).catch(() => {})
+    }
   })
 })

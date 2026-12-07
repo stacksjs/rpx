@@ -36,6 +36,8 @@ export interface DevelopmentDnsOptions {
   verbose?: boolean
   /** Defaults to `process.pid` — stored so stale state can be reconciled after crashes. */
   ownerPid?: number
+  /** Replace active DNS domain set rather than merging (used by registry sync). */
+  replace?: boolean
 }
 
 let dnsServer: dgram.Socket | null = null
@@ -60,7 +62,9 @@ interface DnsQuestion {
   class: number
 }
 
-function parseHeader(buffer: Buffer): DnsHeader {
+function parseHeader(buffer: Buffer): DnsHeader | null {
+  if (buffer.length < 12)
+    return null
   return {
     id: buffer.readUInt16BE(0),
     flags: buffer.readUInt16BE(2),
@@ -71,41 +75,53 @@ function parseHeader(buffer: Buffer): DnsHeader {
   }
 }
 
-function parseName(buffer: Buffer, offset: number, depth = 0): { name: string, newOffset: number } {
+function parseName(buffer: Buffer, offset: number, depth = 0): { name: string, newOffset: number } | null {
   const labels: string[] = []
   let currentOffset = offset
-  // Bound label reads so a malformed/truncated packet can't loop forever.
+  let totalLen = 0
   let guard = 0
 
   while (true) {
-    // Every read is bounds-checked: a crafted/truncated packet must not over-read
-    // (RangeError) or spin. A label count this high is already pathological.
     if (currentOffset >= buffer.length || ++guard > 128)
-      break
-    const length = buffer[currentOffset]
+      return null
+    const length = buffer[currentOffset]!
 
     if (length === 0) {
       currentOffset++
       break
     }
 
-    if ((length & 0xC0) === 0xC0) {
-      // Compression pointer. Cap the follow depth so a self-referential or cyclic
-      // pointer chain can't recurse into a stack overflow (a trivial DoS for any
-      // local process that can send a UDP packet to the dev resolver).
+    const typeBits = length & 0xC0
+    if (typeBits === 0xC0) {
       if (currentOffset + 1 >= buffer.length || depth >= 10)
-        break
+        return null
       const pointer = buffer.readUInt16BE(currentOffset) & 0x3FFF
-      const { name } = parseName(buffer, pointer, depth + 1)
-      if (name)
-        labels.push(name)
+      // Only allow backward pointers to prevent cyclic compression loops.
+      if (pointer >= currentOffset)
+        return null
+      const jumped = parseName(buffer, pointer, depth + 1)
+      if (!jumped)
+        return null
+      if (jumped.name) {
+        totalLen += jumped.name.length + (labels.length > 0 ? 1 : 0)
+        if (totalLen > 255)
+          return null
+        labels.push(jumped.name)
+      }
       currentOffset += 2
       break
     }
 
+    // RFC 1035: label lengths must have upper two bits 00 (<= 63 bytes).
+    if (typeBits !== 0)
+      return null
+
     currentOffset++
     if (currentOffset + length > buffer.length)
-      break // truncated label — stop rather than over-read
+      return null
+    totalLen += length + (labels.length > 0 ? 1 : 0)
+    if (totalLen > 255)
+      return null
     labels.push(buffer.subarray(currentOffset, currentOffset + length).toString('ascii'))
     currentOffset += length
   }
@@ -113,8 +129,11 @@ function parseName(buffer: Buffer, offset: number, depth = 0): { name: string, n
   return { name: labels.join('.'), newOffset: currentOffset }
 }
 
-function parseQuestion(buffer: Buffer, offset: number): { question: DnsQuestion, newOffset: number } {
-  const { name, newOffset } = parseName(buffer, offset)
+function parseQuestion(buffer: Buffer, offset: number): { question: DnsQuestion, newOffset: number } | null {
+  const parsedName = parseName(buffer, offset)
+  if (!parsedName || parsedName.newOffset + 4 > buffer.length)
+    return null
+  const { name, newOffset } = parsedName
   const type = buffer.readUInt16BE(newOffset)
   const qclass = buffer.readUInt16BE(newOffset + 2)
 
@@ -125,42 +144,72 @@ function parseQuestion(buffer: Buffer, offset: number): { question: DnsQuestion,
 }
 
 function encodeName(name: string): Buffer {
-  const labels = name.split('.')
+  const labels = name.split('.').filter(Boolean)
   const parts: Buffer[] = []
 
   for (const label of labels) {
-    parts.push(Buffer.from([label.length]))
-    parts.push(Buffer.from(label, 'ascii'))
+    const raw = Buffer.from(label, 'ascii')
+    if (raw.length > 63)
+      throw new Error(`DNS label exceeds 63 bytes: ${label}`)
+    parts.push(Buffer.from([raw.length]))
+    parts.push(raw)
   }
   parts.push(Buffer.from([0]))
 
   return Buffer.concat(parts)
 }
 
-function buildResponse(queryId: number, question: DnsQuestion, ip: string): Buffer {
-  const parts: Buffer[] = []
+/** Authoritative answer flags: QR=1, AA=1, mirroring query's RD bit. */
+function responseFlags(queryFlags: number, rcode: number): number {
+  return 0x8400 | (queryFlags & 0x0100) | (rcode & 0x000F)
+}
 
+function buildEmptyResponse(queryId: number, queryFlags: number, question: DnsQuestion, rcode: number): Buffer {
   const header = Buffer.alloc(12)
   header.writeUInt16BE(queryId, 0)
-  header.writeUInt16BE(0x8180, 2)
+  header.writeUInt16BE(responseFlags(queryFlags, rcode), 2)
+  header.writeUInt16BE(1, 4)
+  header.writeUInt16BE(0, 6)
+  header.writeUInt16BE(0, 8)
+  header.writeUInt16BE(0, 10)
+
+  const qtype = Buffer.alloc(4)
+  qtype.writeUInt16BE(question.type, 0)
+  qtype.writeUInt16BE(question.class, 2)
+  return Buffer.concat([header, encodeName(question.name), qtype])
+}
+
+function buildResponse(queryId: number, queryFlags: number, question: DnsQuestion, ip: string): Buffer {
+  if (question.type !== 1 && question.type !== 28) {
+    // Domain exists but has no records of this type (e.g. HTTPS/65, TXT, MX):
+    // RFC 1035/4074 require NOERROR + ANCOUNT=0 (NODATA), NOT NXDOMAIN.
+    return buildEmptyResponse(queryId, queryFlags, question, 0)
+  }
+
+  const parts: Buffer[] = []
+  const header = Buffer.alloc(12)
+  header.writeUInt16BE(queryId, 0)
+  header.writeUInt16BE(responseFlags(queryFlags, 0), 2)
   header.writeUInt16BE(1, 4)
   header.writeUInt16BE(1, 6)
   header.writeUInt16BE(0, 8)
   header.writeUInt16BE(0, 10)
   parts.push(header)
 
-  parts.push(encodeName(question.name))
+  const encodedName = encodeName(question.name)
+  parts.push(encodedName)
   const qtype = Buffer.alloc(4)
   qtype.writeUInt16BE(question.type, 0)
   qtype.writeUInt16BE(question.class, 2)
   parts.push(qtype)
 
-  parts.push(encodeName(question.name))
+  parts.push(encodedName)
 
   const answer = Buffer.alloc(10)
   answer.writeUInt16BE(question.type, 0)
   answer.writeUInt16BE(1, 2)
-  answer.writeUInt32BE(300, 4)
+  // Short TTL (10s) so stopping a dev server clears promptly from OS caches.
+  answer.writeUInt32BE(10, 4)
 
   if (question.type === 1) {
     answer.writeUInt16BE(4, 8)
@@ -168,42 +217,40 @@ function buildResponse(queryId: number, question: DnsQuestion, ip: string): Buff
     const ipParts = ip.split('.').map(p => Number.parseInt(p, 10))
     parts.push(Buffer.from(ipParts))
   }
-  else if (question.type === 28) {
+  else {
     answer.writeUInt16BE(16, 8)
     parts.push(answer)
     parts.push(Buffer.from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]))
   }
-  else {
-    header.writeUInt16BE(0x8183, 2)
-    header.writeUInt16BE(0, 6)
-    return Buffer.concat([header, encodeName(question.name), qtype])
+
+  return Buffer.concat(parts)
+}
+
+/** Exported for unit tests: handle a raw DNS query packet against `domains`. */
+export function buildDnsReplyForPacket(msg: Buffer, domains: Iterable<string>): Buffer | null {
+  const header = parseHeader(msg)
+  if (!header || (header.flags & 0x8000) !== 0 || header.qdcount < 1)
+    return null
+  const parsed = parseQuestion(msg, 12)
+  if (!parsed)
+    return null
+
+  const { question } = parsed
+  const domainLower = question.name.toLowerCase()
+  let shouldHandle = false
+  for (const configured of domains) {
+    if (domainLower === configured || domainLower.endsWith(`.${configured}`)) {
+      shouldHandle = true
+      break
+    }
   }
 
-  return Buffer.concat(parts)
+  if (shouldHandle)
+    return buildResponse(header.id, header.flags, question, '127.0.0.1')
+  return buildEmptyResponse(header.id, header.flags, question, 3)
 }
 
-function buildNxdomainResponse(queryId: number, question: DnsQuestion): Buffer {
-  const parts: Buffer[] = []
-
-  const header = Buffer.alloc(12)
-  header.writeUInt16BE(queryId, 0)
-  header.writeUInt16BE(0x8183, 2)
-  header.writeUInt16BE(1, 4)
-  header.writeUInt16BE(0, 6)
-  header.writeUInt16BE(0, 8)
-  header.writeUInt16BE(0, 10)
-  parts.push(header)
-
-  parts.push(encodeName(question.name))
-  const qtype = Buffer.alloc(4)
-  qtype.writeUInt16BE(question.type, 0)
-  qtype.writeUInt16BE(question.class, 2)
-  parts.push(qtype)
-
-  return Buffer.concat(parts)
-}
-
-export async function startDnsServer(domains: string[], verbose?: boolean): Promise<boolean> {
+export async function startDnsServer(domains: string[], verbose?: boolean, replace = false): Promise<boolean> {
   if (process.platform !== 'darwin')
     return false
 
@@ -212,51 +259,37 @@ export async function startDnsServer(domains: string[], verbose?: boolean): Prom
     return false
 
   if (dnsServer) {
-    for (const d of devDomains)
-      configuredDomains.add(d)
-    debugLog('dns', 'DNS server already running — merged domains', verbose)
+    if (replace) {
+      configuredDomains = new Set(devDomains)
+    }
+    else {
+      for (const d of devDomains)
+        configuredDomains.add(d)
+    }
+    debugLog('dns', replace ? 'DNS server already running — replaced domains' : 'DNS server already running — merged domains', verbose)
     return true
   }
 
   configuredDomains = new Set(devDomains)
 
   return new Promise((resolve) => {
-    dnsServer = dgram.createSocket('udp4')
+    const server = dgram.createSocket('udp4')
+    dnsServer = server
 
-    dnsServer.on('error', (err) => {
+    server.on('error', (err) => {
       debugLog('dns', `DNS server error: ${err.message}`, verbose)
-      dnsServer?.close()
-      dnsServer = null
+      try { server.close() }
+      catch {}
+      if (dnsServer === server)
+        dnsServer = null
       resolve(false)
     })
 
-    dnsServer.on('message', (msg, rinfo) => {
+    server.on('message', (msg, rinfo) => {
       try {
-        const header = parseHeader(msg)
-        const { question } = parseQuestion(msg, 12)
-
-        debugLog('dns', `Query for ${question.name} type ${question.type} from ${rinfo.address}`, verbose)
-
-        const domainLower = question.name.toLowerCase()
-        let shouldHandle = false
-
-        for (const configured of configuredDomains) {
-          if (domainLower === configured || domainLower.endsWith(`.${configured}`)) {
-            shouldHandle = true
-            break
-          }
-        }
-
-        let response: Buffer
-        if (shouldHandle && (question.type === 1 || question.type === 28)) {
-          response = buildResponse(header.id, question, '127.0.0.1')
-          debugLog('dns', `Responding with localhost for ${question.name}`, verbose)
-        }
-        else {
-          response = buildNxdomainResponse(header.id, question)
-          debugLog('dns', `NXDOMAIN for ${question.name}`, verbose)
-        }
-
+        const response = buildDnsReplyForPacket(msg, configuredDomains)
+        if (!response)
+          return
         dnsServer?.send(response, rinfo.port, rinfo.address)
       }
       catch (err) {
@@ -264,17 +297,21 @@ export async function startDnsServer(domains: string[], verbose?: boolean): Prom
       }
     })
 
-    dnsServer.on('listening', () => {
-      const address = dnsServer?.address()
-      debugLog('dns', `DNS server listening on ${address?.address}:${address?.port}`, verbose)
+    server.on('listening', () => {
+      const address = server.address()
+      debugLog('dns', `DNS server listening on ${address.address}:${address.port}`, verbose)
       resolve(true)
     })
 
     try {
-      dnsServer.bind(DNS_PORT, '127.0.0.1')
+      server.bind(DNS_PORT, '127.0.0.1')
     }
     catch (err) {
       debugLog('dns', `Failed to bind DNS server: ${err}`, verbose)
+      try { server.close() }
+      catch {}
+      if (dnsServer === server)
+        dnsServer = null
       resolve(false)
     }
   })
@@ -299,45 +336,49 @@ export async function isRpxDevelopmentDnsAnswering(host: string, timeoutMs = 500
   if (!domain)
     return false
 
+  const queryId = Math.floor(Math.random() * 0xFFFF) || 1
+
   return new Promise((resolve) => {
     const socket = dgram.createSocket('udp4')
-    const timer = setTimeout(() => {
-      socket.close()
-      resolve(false)
-    }, timeoutMs)
+    let settled = false
+    const finish = (ok: boolean): void => {
+      if (settled)
+        return
+      settled = true
+      clearTimeout(timer)
+      try { socket.close() }
+      catch {}
+      resolve(ok)
+    }
+
+    const timer = setTimeout(() => finish(false), timeoutMs)
+    timer.unref?.()
 
     socket.on('message', (msg) => {
-      clearTimeout(timer)
-      socket.close()
-      try {
-        const header = parseHeader(msg)
-        resolve(header.ancount > 0)
-      }
-      catch {
-        resolve(false)
-      }
+      const header = parseHeader(msg)
+      finish(header !== null && header.id === queryId && (header.flags & 0x0F) === 0 && header.ancount > 0)
     })
 
-    socket.on('error', () => {
-      clearTimeout(timer)
-      socket.close()
-      resolve(false)
-    })
+    socket.on('error', () => finish(false))
 
-    const query = buildQuery(domain, 1)
+    let query: Buffer
+    try {
+      query = buildQuery(domain, 1, queryId)
+    }
+    catch {
+      finish(false)
+      return
+    }
     socket.send(query, DNS_PORT, '127.0.0.1', (err) => {
-      if (err) {
-        clearTimeout(timer)
-        socket.close()
-        resolve(false)
-      }
+      if (err)
+        finish(false)
     })
   })
 }
 
-function buildQuery(name: string, type: number): Buffer {
+function buildQuery(name: string, type: number, id = 1): Buffer {
   const header = Buffer.alloc(12)
-  header.writeUInt16BE(1, 0)
+  header.writeUInt16BE(id, 0)
   header.writeUInt16BE(0x0100, 2)
   header.writeUInt16BE(1, 4)
   const question = Buffer.concat([encodeName(name), Buffer.from([0, type, 0, 1])])
@@ -376,16 +417,21 @@ async function flushDnsCache(verbose?: boolean): Promise<void> {
   if (process.platform !== 'darwin')
     return
 
-  const { execSudoSync, getSudoPassword, isProcessElevated } = await import('./utils')
+  const { authorizeSystemAccess, execSudoFileSync } = await import('./utils')
 
-  if (!isProcessElevated() && !getSudoPassword()) {
-    debugLog('dns', 'Cannot flush DNS cache without SUDO_PASSWORD', verbose)
+  if (!authorizeSystemAccess({ interactive: false })) {
+    debugLog('dns', 'Cannot flush DNS cache without elevated or cached sudo credentials', verbose)
     return
   }
 
   try {
-    execSudoSync('dscacheutil -flushcache')
-    execSudoSync('killall -HUP mDNSResponder 2>/dev/null || true')
+    execSudoFileSync('dscacheutil', ['-flushcache'])
+    try {
+      execSudoFileSync('killall', ['-HUP', 'mDNSResponder'])
+    }
+    catch {
+      // mDNSResponder may not be running in minimal environments
+    }
     debugLog('dns', 'DNS cache flushed', verbose)
   }
   catch (err) {
@@ -393,27 +439,47 @@ async function flushDnsCache(verbose?: boolean): Promise<void> {
   }
 }
 
-/** A resolver basename is interpolated into a root shell command — never trust one
- *  that isn't a plain hostname (it's normalized at the source, but guard here too). */
+const SAFE_RESOLVER_BASENAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/
+
+/** Validate that a resolver basename is a safe RFC 1123 label/hostname directly under `/etc/resolver`. */
 function assertSafeBasename(basename: string): void {
-  if (!/^[a-z0-9.-]+$/.test(basename))
+  if (
+    !basename
+    || basename.length > 253
+    || !SAFE_RESOLVER_BASENAME_RE.test(basename)
+    || path.dirname(resolverFilePath(basename)) !== MACOS_RESOLVER_DIR
+  ) {
     throw new Error(`refusing unsafe resolver basename: ${JSON.stringify(basename)}`)
+  }
 }
 
 async function writeResolverFile(basename: string, verbose?: boolean): Promise<void> {
   assertSafeBasename(basename)
-  const { execSudoSync } = await import('./utils')
-  const content = resolverFileContent().replace(/\n/g, '\\n')
-  const cmd = `bash -c 'mkdir -p ${MACOS_RESOLVER_DIR} && printf "%b" "${content}" > ${resolverFilePath(basename)}'`
-  execSudoSync(cmd)
-  debugLog('dns', `Created ${resolverFilePath(basename)}`, verbose)
+  const targetPath = resolverFilePath(basename)
+  const content = resolverFileContent()
+  const { execSudoFileSync, isProcessElevated } = await import('./utils')
+  if (isProcessElevated()) {
+    await fsp.mkdir(MACOS_RESOLVER_DIR, { recursive: true })
+    await fsp.writeFile(targetPath, content, { encoding: 'utf8', mode: 0o644 })
+  }
+  else {
+    execSudoFileSync('mkdir', ['-p', MACOS_RESOLVER_DIR])
+    execSudoFileSync('tee', [targetPath], content)
+  }
+  debugLog('dns', `Created ${targetPath}`, verbose)
 }
 
 async function removeResolverFile(basename: string, verbose?: boolean): Promise<void> {
   assertSafeBasename(basename)
-  const { execSudoSync } = await import('./utils')
-  execSudoSync(`rm -f ${resolverFilePath(basename)}`)
-  debugLog('dns', `Removed ${resolverFilePath(basename)}`, verbose)
+  const targetPath = resolverFilePath(basename)
+  const { execSudoFileSync, isProcessElevated } = await import('./utils')
+  if (isProcessElevated()) {
+    await fsp.rm(targetPath, { force: true })
+  }
+  else {
+    execSudoFileSync('rm', ['-f', '--', targetPath])
+  }
+  debugLog('dns', `Removed ${targetPath}`, verbose)
 }
 
 /**
@@ -427,9 +493,9 @@ async function installResolvers(basenames: string[], verbose?: boolean): Promise
   if (process.platform !== 'darwin')
     return true
 
-  const { getSudoPassword, isProcessElevated } = await import('./utils')
-  if (!isProcessElevated() && !getSudoPassword()) {
-    debugLog('dns', 'SUDO_PASSWORD not set, cannot create resolver files', verbose)
+  const { authorizeSystemAccess } = await import('./utils')
+  if (!authorizeSystemAccess({ interactive: false })) {
+    debugLog('dns', 'No elevated or cached sudo credentials, cannot create resolver files', verbose)
     return false
   }
 
@@ -449,8 +515,8 @@ async function uninstallResolvers(basenames: string[], verbose?: boolean): Promi
   if (process.platform !== 'darwin')
     return
 
-  const { getSudoPassword, isProcessElevated } = await import('./utils')
-  if (!isProcessElevated() && !getSudoPassword())
+  const { authorizeSystemAccess } = await import('./utils')
+  if (!authorizeSystemAccess({ interactive: false }))
     return
 
   try {
@@ -489,7 +555,7 @@ export async function setupDevelopmentDns(opts: DevelopmentDnsOptions): Promise<
     return false
 
   const basenames = resolverBasenamesForDomains(domains)
-  let started = await startDnsServer(domains, opts.verbose)
+  let started = await startDnsServer(domains, opts.verbose, opts.replace)
   if (!started) {
     const probeHost = domains[0]
     if (probeHost && await isRpxDevelopmentDnsAnswering(probeHost))
@@ -544,6 +610,7 @@ export async function syncDevelopmentDnsFromRegistry(
     rpxDir,
     verbose: opts.verbose,
     ownerPid: opts.ownerPid ?? process.pid,
+    replace: true,
   })
 }
 

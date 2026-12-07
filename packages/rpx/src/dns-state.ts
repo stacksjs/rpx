@@ -1,6 +1,8 @@
+import { randomUUID } from 'node:crypto'
 import * as fsp from 'node:fs/promises'
 import { homedir } from 'node:os'
 import * as path from 'node:path'
+import { log } from './logger'
 
 export const DNS_STATE_VERSION = 1 as const
 export const RPX_DNS_STATE_FILE = 'dns-state.json'
@@ -54,35 +56,41 @@ export async function loadDnsState(rpxDir: string = defaultRpxDir()): Promise<Dn
   catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT')
       return null
+    if (err instanceof SyntaxError) {
+      log.warn(`Corrupt DNS state at ${getDnsStatePath(rpxDir)}; ignoring`)
+      return null
+    }
     throw err
   }
 }
 
 export async function saveDnsState(rpxDir: string, state: DnsState): Promise<void> {
   await fsp.mkdir(rpxDir, { recursive: true })
-  await fsp.writeFile(getDnsStatePath(rpxDir), `${JSON.stringify(state, null, 2)}\n`, 'utf8')
+  const finalPath = getDnsStatePath(rpxDir)
+  const tmpPath = `${finalPath}.tmp.${process.pid}.${randomUUID().slice(0, 8)}`
+  await fsp.writeFile(tmpPath, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
+  await fsp.rename(tmpPath, finalPath)
 }
 
 export async function clearDnsState(rpxDir: string): Promise<void> {
   await fsp.rm(getDnsStatePath(rpxDir), { force: true })
 }
 
+/** Strict RFC 1123 multi-label or single-label hostname pattern (no empty labels, no `..`, no leading/trailing hyphens). */
+const RFC1123_HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/
+
 /**
- * Normalize a dev hostname. Returns null for localhost / IPs — those use /etc/hosts only.
+ * Normalize a dev hostname. Returns null for localhost / IPs / unsafe labels — those use /etc/hosts only.
  */
 export function normalizeDevDomain(raw: string): string | null {
   const domain = raw.trim().toLowerCase().replace(/\.$/, '')
-  if (!domain || domain.includes('127.0.0.1'))
+  if (!domain || domain.length > 253 || domain.includes('127.0.0.1'))
     return null
   if (domain === 'localhost' || domain.endsWith('.localhost'))
     return null
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(domain))
     return null
-  // Only real hostname characters. Basenames derived from this flow into
-  // sudo-elevated `/etc/resolver` shell commands, so anything that could be a
-  // shell metacharacter (quotes, `;`, `$`, spaces, …) must be rejected at the
-  // source rather than trusted from a registry entry a local process can write.
-  if (!/^[a-z0-9.-]+$/.test(domain))
+  if (!RFC1123_HOSTNAME_RE.test(domain))
     return null
   return domain
 }
