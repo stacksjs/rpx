@@ -2,7 +2,7 @@ import { startProxies as startProxiesFunc } from './start'
 
 export { colors } from './colors'
 
-export { config, config as defaultConfig } from './config'
+export { config, config as defaultConfig, getConfig } from './config'
 
 export {
   addHosts,

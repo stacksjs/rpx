@@ -3,10 +3,12 @@ import { dirname, join } from 'node:path'
 import * as process from 'node:process'
 import { fileURLToPath } from 'node:url'
 
-// Avoid loading a Stacks app's bunfig/preloader when invoked from a project cwd.
+// Preserve the caller's working directory while shielding module-load time from
+// any unrelated Stacks app bunfig/preloader, then restore cwd before actions run.
+const invocationCwd = process.cwd()
 process.chdir(join(dirname(fileURLToPath(import.meta.url)), '..'))
 import { CLI } from '@stacksjs/clapp'
-import { config, getConfig } from '../src/config'
+import { getConfig } from '../src/config'
 import { listDiscoverableSites, siteIdForHost } from '../src/site-resolver'
 import {
   ensureDaemonRunning,
@@ -18,7 +20,6 @@ import {
   runDaemon,
   stopDaemon,
 } from '../src/daemon'
-import { reconcileStaleDevelopmentDns } from '../src/dns'
 import { processManager } from '../src/process-manager'
 import {
   getRegistryDir,
@@ -32,6 +33,13 @@ import { DEFAULT_GATEWAY_CERTS_DIR, DEFAULT_GATEWAY_SITES_DIR, startGateway } fr
 import { startProxies, startProxy } from '../src/start'
 import { isMultiProxyConfig } from '../src/utils'
 import { version } from '../src/version'
+
+try {
+  process.chdir(invocationCwd)
+}
+catch {
+  // Invocation directory may no longer exist; continue from package dir.
+}
 
 const cli = new CLI('rpx')
 
@@ -84,38 +92,14 @@ cli
   .example('rpx start --from localhost:5173 --to my-project.localhost --change-origin')
   .example('rpx start --single-port-mode --https-port 8443')
   .action(async (options?: CLIOptions) => {
-    if (!options?.from || !options.to) {
-      return startProxies(config)
-    }
+    const userConfig = await getConfig(invocationCwd)
+    const httpPort = parsePort(options?.httpPort)
+    const httpsPort = parsePort(options?.httpsPort)
 
-    // Convert CLI options to ProxyOption
-    const proxyOptions: ProxyOption = {
-      from: options.from,
-      to: options.to,
-      https: {
-        keyPath: options.keyPath,
-        certPath: options.certPath,
-        caCertPath: options.caCertPath,
-      },
-      cleanup: {
-        certs: options.certsCleanup || false,
-        hosts: options.hostsCleanup || false,
-      },
-      verbose: options.verbose || false,
-      changeOrigin: options.changeOrigin || false,
-      imgx: options.imgx || false,
-      singlePortMode: options.singlePortMode || false,
-      httpPort: options.httpPort !== undefined ? Number(options.httpPort) : undefined,
-      httpsPort: options.httpsPort !== undefined ? Number(options.httpsPort) : undefined,
-      viaDaemon: options.viaDaemon || false,
-      id: options.id,
-    }
-
-    // Add start options if provided
-    if (options.startCommand) {
-      const startOptions: StartOptions = {
-        command: options.startCommand,
-      }
+    // Parse optional --start-command into StartOptions
+    let startOptions: StartOptions | undefined
+    if (options?.startCommand) {
+      startOptions = { command: options.startCommand }
       if (options.startCwd)
         startOptions.cwd = options.startCwd
       if (options.startEnv) {
@@ -127,8 +111,63 @@ cli
           process.exit(1)
         }
       }
-      proxyOptions.start = startOptions
     }
+
+    if (!options?.from || !options.to) {
+      return startProxies({
+        ...userConfig,
+        ...(options?.from ? { from: options.from } : {}),
+        ...(options?.to ? { to: options.to } : {}),
+        ...(options?.verbose !== undefined ? { verbose: options.verbose } : {}),
+        ...(options?.changeOrigin !== undefined ? { changeOrigin: options.changeOrigin } : {}),
+        ...(options?.imgx !== undefined ? { imgx: options.imgx } : {}),
+        ...(options?.singlePortMode !== undefined ? { singlePortMode: options.singlePortMode } : {}),
+        ...(httpPort !== undefined ? { httpPort } : {}),
+        ...(httpsPort !== undefined ? { httpsPort } : {}),
+        ...(options?.viaDaemon !== undefined ? { viaDaemon: options.viaDaemon } : {}),
+        ...(options?.id !== undefined ? { id: options.id } : {}),
+        ...(startOptions ? { start: startOptions } : {}),
+      })
+    }
+
+    // Build explicit TLS override only when certificate paths were supplied on the CLI.
+    const hasTlsPaths = Boolean(options.keyPath || options.certPath || options.caCertPath)
+    const httpsOpt = hasTlsPaths
+      ? {
+          keyPath: options.keyPath,
+          certPath: options.certPath,
+          caCertPath: options.caCertPath,
+        }
+      : userConfig.https
+
+    // Keep hostsManagement decoupled from --hosts-cleanup (omitting --hosts-cleanup
+    // means "don't delete entries on exit", NOT "disable hosts management").
+    const cleanupOpt = (options.certsCleanup || options.hostsCleanup)
+      ? {
+          certs: options.certsCleanup || false,
+          hosts: options.hostsCleanup || false,
+        }
+      : userConfig.cleanup
+
+    const proxyOptions: ProxyOption = {
+      from: options.from,
+      to: options.to,
+      https: httpsOpt,
+      cleanup: cleanupOpt,
+      hostsManagement: userConfig.hostsManagement ?? true,
+      verbose: options.verbose || false,
+      changeOrigin: options.changeOrigin || false,
+      imgx: options.imgx || false,
+      singlePortMode: options.singlePortMode || false,
+      httpPort,
+      httpsPort,
+      viaDaemon: options.viaDaemon || false,
+      id: options.id,
+      ...(startOptions ? { start: startOptions } : {}),
+    }
+
+    if (proxyOptions.singlePortMode)
+      return startProxies(proxyOptions)
 
     return startProxy(proxyOptions)
   })
@@ -137,10 +176,11 @@ cli
   .command('watch:start <proxy>', 'Start the dev server for a specific proxy')
   .option('--verbose', 'Enable verbose logging')
   .action(async (proxyId: string, options: { verbose?: boolean }) => {
+    const loadedConfig = await getConfig(invocationCwd)
     // Find the proxy configuration
-    const proxyConfig = isMultiProxyConfig(config)
-      ? config.proxies.find((p: BaseProxyConfig) => p.to === proxyId || `${p.from}-${p.to}` === proxyId)
-      : config.to === proxyId ? config : null
+    const proxyConfig = isMultiProxyConfig(loadedConfig)
+      ? loadedConfig.proxies.find((p: BaseProxyConfig) => p.to === proxyId || `${p.from}-${p.to}` === proxyId)
+      : loadedConfig.to === proxyId ? loadedConfig : null
 
     if (!proxyConfig?.start) {
       console.error(`No watch configuration found for proxy: ${proxyId}`)
@@ -214,6 +254,23 @@ function parsePort(value: number | string | undefined): number | undefined {
   return port
 }
 
+function parsePositiveInt(value: number | string | undefined, flagName: string): number | undefined {
+  if (value === undefined)
+    return undefined
+  const n = typeof value === 'string' ? Number.parseInt(value, 10) : value
+  if (!Number.isInteger(n) || n <= 0)
+    throw new Error(`invalid ${flagName}: ${JSON.stringify(value)} (expected a positive integer)`)
+  return n
+}
+
+function formatRegistryTarget(entry: { from?: import('../src/types').ProxyFrom, static?: string | import('../src/types').StaticRouteConfig }): string {
+  if (entry.static)
+    return `static ${typeof entry.static === 'string' ? entry.static : entry.static.dir}`
+  if (Array.isArray(entry.from))
+    return entry.from.map(u => (typeof u === 'string' ? u : u.url)).join(', ')
+  return entry.from ?? '<unknown>'
+}
+
 function parseList(value: string | undefined): string[] {
   return (value ?? '').split(',').map(entry => entry.trim()).filter(Boolean)
 }
@@ -248,7 +305,7 @@ cli
         https: opts.https !== false,
         httpPort: parsePort(opts.httpPort),
         httpsPort: parsePort(opts.httpsPort),
-        maxTlsContexts: opts.maxTlsContexts === undefined ? undefined : Number.parseInt(String(opts.maxTlsContexts), 10),
+        maxTlsContexts: parsePositiveInt(opts.maxTlsContexts, '--max-tls-contexts'),
         localCa: opts.localCaDir
           ? { dir: opts.localCaDir, hosts: localCaHosts, ips: localCaIps, installTrust: opts.installTrust === true }
           : undefined,
@@ -284,7 +341,7 @@ interface DaemonStartOptions {
  * the opt-in), and lets `--roots a,b` override the scan roots from the CLI.
  */
 async function resolveOnDemandSitesConfig(rootsCsv: string | undefined): Promise<OnDemandSitesConfig> {
-  const loaded = await getConfig().catch(() => null)
+  const loaded = await getConfig(invocationCwd).catch(() => null)
   const base: OnDemandSitesConfig = { ...(loaded?.onDemand ?? {}), enabled: true }
   if (rootsCsv) {
     const roots = rootsCsv.split(',').map(r => r.trim()).filter(Boolean)
@@ -300,7 +357,7 @@ cli
   .option('--registry-dir <path>', 'Override the registry dir (default <rpx-dir>/registry.d)')
   .option('--https-port <port>', 'HTTPS port (default 443)', { default: 443 })
   .option('--http-port <port>', 'HTTP redirect port; 0 to disable (default 80)', { default: 80 })
-  .option('--hostname <host>', 'Bind address (default 0.0.0.0)', { default: '0.0.0.0' })
+  .option('--hostname <host>', 'Bind address (default dual-stack ::, falling back to 0.0.0.0)')
   .option('--certs-dir <path>', 'Directory of real PEM certs for per-domain SNI (<domain>.crt/.key, _wildcard.<apex>.crt/.key)')
   .option('--workers <n>', 'Run as a multi-core cluster of N worker processes (default 1; also RPX_WORKERS)')
   .option('--on-demand', 'Lazily boot a project\'s dev server the first time its host is visited (reads config `onDemand`)')
@@ -314,11 +371,11 @@ cli
       const handle = await runDaemon({
         rpxDir: opts.rpxDir,
         registryDir: opts.registryDir,
-        httpsPort: typeof opts.httpsPort === 'string' ? Number.parseInt(opts.httpsPort, 10) : opts.httpsPort,
-        httpPort: typeof opts.httpPort === 'string' ? Number.parseInt(opts.httpPort, 10) : opts.httpPort,
+        httpsPort: parsePort(opts.httpsPort),
+        httpPort: parsePort(opts.httpPort),
         hostname: opts.hostname,
         productionCerts: opts.certsDir ? { certsDir: opts.certsDir } : undefined,
-        workers: opts.workers === undefined ? undefined : (typeof opts.workers === 'string' ? Number.parseInt(opts.workers, 10) : opts.workers),
+        workers: parsePositiveInt(opts.workers, '--workers'),
         onDemandSites,
         verbose: opts.verbose ?? true,
       })
@@ -366,7 +423,7 @@ cli
     const rpxDir = opts.rpxDir ?? getDaemonRpxDir()
     const pid = await readDaemonPid(rpxDir)
     const running = await isDaemonRunning(rpxDir)
-    const registryDir = opts.registryDir
+    const registryDir = opts.registryDir ?? (opts.rpxDir ? join(opts.rpxDir, 'registry.d') : getRegistryDir())
     const entries = await readAll(registryDir).catch(() => [])
 
     if (opts.json) {
@@ -375,7 +432,7 @@ cli
         pid,
         pidFile: getDaemonPidPath(rpxDir),
         rpxDir,
-        registryDir: registryDir ?? getRegistryDir(),
+        registryDir,
         entries,
       }, null, 2))
       return
@@ -390,7 +447,7 @@ cli
       console.log(`rpx daemon: running (pid=${pid})`)
       console.log(`pid file: ${getDaemonPidPath(rpxDir)}`)
     }
-    console.log(`registry: ${registryDir ?? getRegistryDir()}`)
+    console.log(`registry: ${registryDir}`)
     if (entries.length === 0) {
       console.log('no registered hosts')
       return
@@ -398,7 +455,7 @@ cli
     console.log(`registered hosts (${entries.length}):`)
     for (const e of entries) {
       const ownerSuffix = e.pid !== undefined ? `, pid=${e.pid}` : ''
-      console.log(`  https://${e.to}  →  ${e.from}  (id=${e.id}${ownerSuffix})`)
+      console.log(`  https://${e.to}  →  ${formatRegistryTarget(e)}  (id=${e.id}${ownerSuffix})`)
     }
   })
 
@@ -443,6 +500,7 @@ cli
       process.exit(1)
     }
 
+    const registryDir = opts.registryDir ?? (opts.rpxDir ? join(opts.rpxDir, 'registry.d') : undefined)
     try {
       // No pid: `rpx register` is a fire-and-forget CLI invocation. The entry
       // persists until explicit `rpx unregister`. Long-running consumers (e.g.
@@ -456,7 +514,7 @@ cli
         createdAt: new Date().toISOString(),
         cleanUrls: opts.cleanUrls,
         changeOrigin: opts.changeOrigin,
-      }, opts.registryDir, opts.verbose)
+      }, registryDir, opts.verbose)
     }
     catch (err) {
       console.error(`failed to write registry entry: ${(err as Error).message}`)
@@ -562,7 +620,8 @@ cli
     const { readFile } = await import('node:fs/promises')
     const { join } = await import('node:path')
     const rpxDir = opts.rpxDir ?? getDaemonRpxDir()
-    const logPath = join(rpxDir, 'sites', `${siteIdForHost(host.split(':')[0]!)}.log`)
+    const normalizedHost = (host.split(':')[0] ?? host).toLowerCase()
+    const logPath = join(rpxDir, 'sites', `${siteIdForHost(normalizedHost)}.log`)
     let text: string
     try {
       text = await readFile(logPath, 'utf8')
@@ -571,9 +630,9 @@ cli
       console.log(`no log for ${host} (it may not have been booted yet) — looked in ${logPath}`)
       return
     }
-    const n = opts.lines === undefined ? undefined : (typeof opts.lines === 'string' ? Number.parseInt(opts.lines, 10) : opts.lines)
+    const n = parsePositiveInt(opts.lines, '--lines')
     const lines = text.split('\n')
-    process.stdout.write((n && n > 0 ? lines.slice(-n) : lines).join('\n'))
+    process.stdout.write((n ? lines.slice(-n) : lines).join('\n'))
   })
 
 cli.command('version', 'Show the version of the Reverse Proxy CLI').action(() => {

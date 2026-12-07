@@ -1,6 +1,7 @@
 import type { ProxyConfig } from './types'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
+import * as process from 'node:process'
 import { loadConfig } from 'bunfig'
 
 export const defaultConfig: ProxyConfig = {
@@ -27,18 +28,22 @@ export const defaultConfig: ProxyConfig = {
   regenerateUntrustedCerts: true,
 }
 
-// Lazy-loaded config to avoid top-level await (enables bun --compile)
-let _config: ProxyConfig | null = null
+// Lazy-loaded config cached per working directory (avoids top-level await for `bun --compile`).
+const _configCache = new Map<string, ProxyConfig>()
 
-export async function getConfig(): Promise<ProxyConfig> {
-  if (!_config) {
-    _config = await loadConfig({
-  name: 'rpx',
-  cwd: resolve(__dirname, '..'),
-  defaultConfig,
-})
-  }
-  return _config
+export async function getConfig(cwd: string = process.cwd()): Promise<ProxyConfig> {
+  const resolvedCwd = resolve(cwd)
+  const cached = _configCache.get(resolvedCwd)
+  if (cached)
+    return cached
+
+  const loaded = await loadConfig({
+    name: 'rpx',
+    cwd: resolvedCwd,
+    defaultConfig,
+  })
+  _configCache.set(resolvedCwd, loaded)
+  return loaded
 }
 
 // For backwards compatibility - synchronous access with default fallback
