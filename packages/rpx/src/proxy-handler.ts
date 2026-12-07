@@ -179,6 +179,8 @@ function peerAddress(req: Request, server?: ProxyServer): string {
 interface WsData {
   targetUrl: string
   forwardHeaders: Record<string, string>
+  pool?: UpstreamPool
+  upstreamState?: UpstreamState
 }
 
 /** Per-socket state: the upstream client + a buffer for early client frames. */
@@ -188,6 +190,52 @@ interface WsState {
   pending: Array<string | ArrayBufferLike | Uint8Array>
   /** Running byte total of {@link pending}, bounded by {@link MAX_WS_PENDING_BYTES}. */
   pendingBytes: number
+  connectTimer: ReturnType<typeof setTimeout> | null
+  pool?: UpstreamPool
+  upstreamState?: UpstreamState
+  released: boolean
+}
+
+const WS_CONNECT_TIMEOUT_MS = 30_000
+
+/**
+ * Sanitize WebSocket close codes per RFC 6455 §7.4.1: codes 1005 (no status),
+ * 1006 (abnormal), and 1015 (TLS failure) MUST NOT be sent in a Close frame
+ * (Bun/browsers throw RangeError if passed to `ws.close(code)`, which would
+ * silently leak the opposite socket).
+ */
+function sanitizeWsCloseCode(code: number | undefined): number | undefined {
+  if (code === undefined || code === 0)
+    return 1000
+  if (code === 1005)
+    return undefined
+  if (code === 1006 || code === 1015)
+    return 1011
+  if ((code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999))
+    return code
+  return 1000
+}
+
+function safeCloseClientWs(ws: ServerWebSocket<WsData>, code?: number, reason?: string): void {
+  const safeCode = sanitizeWsCloseCode(code)
+  try {
+    if (safeCode === undefined)
+      ws.close()
+    else
+      ws.close(safeCode, reason ?? '')
+  }
+  catch { /* already closing */ }
+}
+
+function safeCloseUpstreamWs(upstream: WebSocket, code?: number, reason?: string): void {
+  const safeCode = sanitizeWsCloseCode(code)
+  try {
+    if (safeCode === undefined)
+      upstream.close()
+    else
+      upstream.close(safeCode, reason ?? '')
+  }
+  catch { /* already closed */ }
 }
 
 /**
@@ -206,6 +254,7 @@ const HOP_BY_HOP = new Set([
   'keep-alive',
   'proxy-authenticate',
   'proxy-authorization',
+  'proxy-connection',
   'te',
   'trailer',
   'transfer-encoding',
@@ -222,7 +271,6 @@ function forwardFetchResponse(response: Response): Response {
     headers.delete(field)
   for (const field of HOP_BY_HOP)
     headers.delete(field)
-  headers.delete('proxy-connection')
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
 }
 
@@ -235,19 +283,32 @@ const COMPRESSIBLE_RESPONSE_TYPES = [
   'application/rss+xml',
   'application/atom+xml',
   'application/manifest+json',
+  'application/wasm',
   'image/svg+xml',
 ]
 
 const MIN_COMPRESSION_BYTES = 1024
 
 /**
- * Whether the client permits gzip. Quality values matter: `gzip;q=0` is an
- * explicit refusal, even though a substring check would mistake it for
- * support. A wildcard applies only when gzip was not named directly.
+ * Whether the client permits gzip. Fast-paths common headers without `;`
+ * parameters to avoid per-request regex/array allocations.
  */
 function acceptsGzip(header: string | null): boolean {
   if (!header)
     return false
+
+  // Fast path: no quality parameters (`;`) in header — e.g. `gzip, deflate, br`.
+  if (!header.includes(';')) {
+    const lower = header.toLowerCase()
+    if (lower === 'gzip' || lower === '*')
+      return true
+    for (const part of lower.split(',')) {
+      const token = part.trim()
+      if (token === 'gzip' || token === '*')
+        return true
+    }
+    return false
+  }
 
   let wildcardQuality: number | null = null
   for (const rawPart of header.split(',')) {
@@ -278,18 +339,15 @@ function addVaryAcceptEncoding(headers: Headers): void {
     return
   }
 
-  if (!vary.split(',').some(value => value.trim().toLowerCase() === 'accept-encoding'))
-    headers.set('vary', `${vary}, Accept-Encoding`)
+  const tokens = vary.split(',').map(value => value.trim().toLowerCase())
+  if (tokens.includes('*') || tokens.includes('accept-encoding'))
+    return
+  headers.set('vary', `${vary}, Accept-Encoding`)
 }
 
 /**
  * Compress an upstream text response at the proxy boundary when the app did
- * not. This is deliberately streaming: buffering a large server-rendered page
- * would trade transfer time for a later first byte, while CompressionStream
- * can start sending gzip output as soon as the upstream produces body chunks.
- *
- * Applications that already serve Brotli/gzip pass through untouched. Range
- * responses and `no-transform` opt-outs are also preserved byte-for-byte.
+ * not. Streaming via CompressionStream so TTFB is unaffected.
  */
 export function compressResponseForClient(request: Request, response: Response): Response {
   if (
@@ -299,19 +357,19 @@ export function compressResponseForClient(request: Request, response: Response):
     || response.status === 304
     || !response.body
     || response.headers.has('content-encoding')
-    || response.headers.get('cache-control')?.toLowerCase().includes('no-transform')
     || request.headers.has('range')
-    || !acceptsGzip(request.headers.get('accept-encoding'))
   )
     return response
 
+  const acceptEncoding = request.headers.get('accept-encoding')
+  const clientAcceptsGzip = acceptsGzip(acceptEncoding)
   const contentType = response.headers.get('content-type')?.toLowerCase() ?? ''
-  // Event streams must deliver small frames while the response stays open.
-  // CompressionStream buffers them until its block fills or the stream ends,
-  // hiding heartbeats and leaving an otherwise healthy connection idle.
   if (contentType.split(';', 1)[0]?.trim() === 'text/event-stream')
     return response
-  if (!COMPRESSIBLE_RESPONSE_TYPES.some(type => contentType.startsWith(type)))
+  const isCompressible = COMPRESSIBLE_RESPONSE_TYPES.some(type => contentType.startsWith(type))
+    || contentType.includes('+json')
+    || contentType.includes('+xml')
+  if (!isCompressible)
     return response
 
   const declaredLength = response.headers.get('content-length')
@@ -321,12 +379,27 @@ export function compressResponseForClient(request: Request, response: Response):
       return response
   }
 
+  if (response.headers.get('cache-control')?.toLowerCase().includes('no-transform'))
+    return response
+
+  if (!clientAcceptsGzip) {
+    // RFC 9110 §12.5.5: advertise Vary: Accept-Encoding even on uncompressed
+    // negotiable responses so shared caches don't serve wrong representations.
+    if (response.headers.get('vary')?.toLowerCase().includes('accept-encoding') || response.headers.get('vary')?.trim() === '*')
+      return response
+    const headers = new Headers(response.headers)
+    addVaryAcceptEncoding(headers)
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    })
+  }
+
   const headers = new Headers(response.headers)
   headers.set('content-encoding', 'gzip')
   addVaryAcceptEncoding(headers)
 
-  // These describe the original representation and become invalid after the
-  // proxy transforms it. Bun will frame the streaming body for the client.
   headers.delete('content-length')
   headers.delete('content-md5')
   headers.delete('content-digest')
@@ -341,25 +414,32 @@ export function compressResponseForClient(request: Request, response: Response):
 }
 
 function extractHostname(req: Request): string {
-  const hostHeader = req.headers.get('host') || ''
-  // Strip port (`stacks.localhost:443` → `stacks.localhost`) without allocating
-  // an array (`split`) on every request.
-  const colon = hostHeader.indexOf(':')
-  return colon === -1 ? hostHeader : hostHeader.slice(0, colon)
+  const hostHeader = (req.headers.get('host') || '').trim()
+  if (!hostHeader)
+    return ''
+  let host: string
+  if (hostHeader.startsWith('[')) {
+    const end = hostHeader.indexOf(']')
+    host = end !== -1 ? hostHeader.slice(0, end + 1) : hostHeader
+  }
+  else {
+    const colon = hostHeader.indexOf(':')
+    host = colon === -1 ? hostHeader : hostHeader.slice(0, colon)
+  }
+  const lower = host.toLowerCase()
+  return lower.endsWith('.') ? lower.slice(0, -1) : lower
 }
 
 /**
- * Strip the route's mount prefix (`basePath`) from a request pathname so a
- * target mounted under `/docs` sees `/` for `/docs` and `/guide` for
- * `/docs/guide`. A `/` (or empty) base strips nothing. The result always keeps
- * a leading `/`.
+ * Strip the route's mount prefix (`basePath`) from a request pathname. Zero-alloc
+ * hot-path check using charCodeAt(47) ('/').
  */
 export function stripBasePath(pathname: string, basePath?: string): string {
   if (!basePath || basePath === '/')
     return pathname
   if (pathname === basePath)
     return '/'
-  if (pathname.startsWith(`${basePath}/`)) {
+  if (pathname.length > basePath.length && pathname.startsWith(basePath) && pathname.charCodeAt(basePath.length) === 47) {
     const rest = pathname.slice(basePath.length)
     return rest === '' ? '/' : rest
   }
@@ -430,19 +510,57 @@ function splitPathQuery(rawUrl: string): { pathname: string, search: string } {
  * is upgraded (returns `undefined` so Bun completes the handshake) and the
  * traffic is handled by the `websocket` handler from {@link createProxyWebSocketHandler}.
  */
+/** Track `upstream.activeConnections` across the full lifetime of a streaming response body. */
+function trackStreamingActiveConn(res: Response, onDone: () => void): Response {
+  if (!res.body) {
+    onDone()
+    return res
+  }
+  let settled = false
+  const finish = (): void => {
+    if (!settled) {
+      settled = true
+      onDone()
+    }
+  }
+  const reader = res.body.getReader()
+  const wrapped = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read()
+        if (done) {
+          finish()
+          controller.close()
+          return
+        }
+        if (value)
+          controller.enqueue(value)
+      }
+      catch (err) {
+        finish()
+        controller.error(err)
+      }
+    },
+    async cancel(reason) {
+      finish()
+      await reader.cancel(reason).catch(() => {})
+    },
+  })
+  return new Response(wrapped, { status: res.status, statusText: res.statusText, headers: res.headers })
+}
+
+function upstreamTimeoutMsFromEnv(): number {
+  const v = Number.parseInt(process.env.RPX_UPSTREAM_TIMEOUT ?? '', 10)
+  return Number.isFinite(v) && v > 0 ? v * 1000 : 0
+}
+
 export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, onNoRoute?: OnNoRoute): ProxyFetchHandler {
   const inner = async (req: Request, server?: ProxyServer): Promise<Response | undefined> => {
     const { pathname, search } = splitPathQuery(req.url)
     const hostname = extractHostname(req)
-    // Resolved once, here: the socket may be gone by the time a fallback or
-    // retry runs, and every forwarding path below must agree on one value.
-    const clientIp = peerAddress(req, server)
 
     let route = getRoute(hostname, pathname)
     if (!route && onNoRoute) {
-      // No live route — give the daemon a chance to boot an on-demand site. It
-      // either serves a splash/error page directly, or signals `retry` once the
-      // freshly-published route is in the table so we proxy this same request.
       const outcome = await onNoRoute(hostname, pathname, req)
       if (outcome instanceof Response)
         return outcome
@@ -467,18 +585,13 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
     // Redirect route: answer with a `Location` instead of touching an upstream
     // or disk. Enforced after the auth gate but before every transport.
     if (route.redirect) {
-      const location = buildRedirectLocation(route.redirect, pathname, search)
+      const redirPath = route.stripBasePathPrefix ? stripBasePath(pathname, route.basePath) : pathname
+      const location = buildRedirectLocation(route.redirect, redirPath, search)
       debugLog('request', `${route.redirect.status} redirect ${hostname}${pathname} → ${location}`, verbose)
       return new Response(null, { status: route.redirect.status, headers: { location } })
     }
 
-    // Static file serving short-circuits everything else. Strip the route's
-    // mount prefix (default for static) so a dir mounted at `/docs` serves its
-    // own root for `/docs`.
-    //
-    // The stripped prefix and the query string are handed along, because a
-    // clean-URL redirect has to name a URL the client can come back to: built
-    // from the stripped path alone it pointed outside the mount entirely.
+    // Static file serving short-circuits everything else.
     if (route.static) {
       const strip = route.stripBasePathPrefix ?? true
       const staticPath = strip ? stripBasePath(pathname, route.basePath) : pathname
@@ -490,8 +603,17 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
       return applyImgxTransform(req, pathname, search, route.imgx, staticRes, verbose)
     }
 
-    // WebSocket upgrade: hand the socket to Bun and dial the upstream on open.
-    if (req.headers.get('upgrade')?.toLowerCase() === 'websocket') {
+    // Deferred until we actually proxy or upgrade — skips requestIP + regex on 404/static/redirect/401.
+    const clientIp = peerAddress(req, server)
+    const forwardedProto: 'http' | 'https' = req.url.startsWith('http://') ? 'http' : 'https'
+
+    // WebSocket upgrade: require GET + Upgrade: websocket (and Connection: upgrade if Connection is present).
+    const connHeader = req.headers.get('connection')
+    const isWsUpgrade = req.method === 'GET'
+      && req.headers.get('upgrade')?.toLowerCase() === 'websocket'
+      && (!connHeader || connectionOptions(connHeader).includes('upgrade'))
+
+    if (isWsUpgrade) {
       const wsUpstream = pickUpstream(route)
       if (!server || !wsUpstream)
         return new Response('WebSocket upgrade not supported here', { status: 400 })
@@ -499,18 +621,22 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
       const { targetHost, targetPath } = resolveTarget(pathname, route, wsUpstream, verbose)
       const targetUrl = `ws://${targetHost}${targetPath}${search}`
 
+      const connScoped = connHeader ? new Set(connectionOptions(connHeader)) : null
       const forwardHeaders: Record<string, string> = {}
       for (const [k, v] of req.headers) {
-        if (!HOP_BY_HOP.has(k.toLowerCase()) && k.toLowerCase() !== 'host')
+        const lower = k.toLowerCase()
+        if (!HOP_BY_HOP.has(lower) && !connScoped?.has(lower) && lower !== 'host')
           forwardHeaders[k] = v
       }
       forwardHeaders.host = targetHost
       forwardHeaders['x-forwarded-for'] = clientIp
       forwardHeaders['x-real-ip'] = clientIp
-      forwardHeaders['x-forwarded-proto'] = 'https'
+      forwardHeaders['x-forwarded-proto'] = forwardedProto
       forwardHeaders['x-forwarded-host'] = hostname
+      if (route.changeOrigin)
+        forwardHeaders.origin = `http://${targetHost}`
 
-      const data: WsData = { targetUrl, forwardHeaders }
+      const data: WsData = { targetUrl, forwardHeaders, pool: route.upstreamPool, upstreamState: wsUpstream }
       const ok = server.upgrade(req, { data })
       if (ok) {
         debugLog('ws', `upgraded ${hostname}${targetPath} → ${targetUrl}`, verbose)
@@ -521,18 +647,13 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
 
     const upstream = pickUpstream(route)
     if (!upstream) {
-      // Either no upstream configured at all, or (N>1 pool) every upstream is
-      // currently unhealthy — same 502 status as the pre-load-balancer
-      // "no upstream configured" case for a static/redirect-less route.
       return new Response(`No upstream configured for ${hostname}`, { status: 502 })
     }
 
-    // Strip `.html` and 301 to the clean URL when enabled — before any upstream
-    // work, since the redirect doesn't depend on the origin response. `pathname`
-    // still carries the mount prefix on this path (proxy routes don't strip by
-    // default), but the query string lives in `search` and would be dropped.
-    if (route.cleanUrls && pathname.endsWith('.html')) {
-      const cleanPath = pathname.replace(/\.html$/, '')
+    // Strip `.html` and 301 to the clean URL for GET/HEAD only; collapse leading
+    // slashes so `//evil.com/x.html` can never become a protocol-relative open redirect.
+    if (route.cleanUrls && (req.method === 'GET' || req.method === 'HEAD') && /\.html$/i.test(pathname)) {
+      const cleanPath = pathname.replace(/^\/+/, '/').replace(/\.html$/i, '') || '/'
       return new Response(null, {
         status: 301,
         headers: { Location: `${cleanPath}${search}` },
@@ -542,18 +663,8 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
     const { targetHost, targetPath } = resolveTarget(pathname, route, upstream, verbose)
     const originOverride = route.changeOrigin ? `http://${targetHost}` : undefined
 
-    // Forward through the pooled raw-socket transport: a reused keepalive pool
-    // per upstream (like nginx's `keepalive`) that stays flat under load, where
-    // fetch()'s connection churn exhausts ephemeral ports and collapses (~15x).
-    // Forwarded headers (host, x-forwarded-*, origin) are serialized inline with
-    // the passthrough headers — no intermediate Headers copy on the hot path. The
-    // pool declines what it doesn't handle (streaming uploads, Expect, upgrades)
-    // via FALLBACK, and bodyless requests can retry through fetch() as a backstop.
     const hasBody = req.body != null && req.method !== 'GET' && req.method !== 'HEAD'
 
-    // Per-route request body malware scanning (Guardian P8.20): inspect before
-    // any bytes reach the upstream, returning 403/413/503 on rejection or
-    // forwarding the exact unmodified body bytes on a clean verdict.
     let forwardBody: ReadableStream<Uint8Array> | null = req.body
     let scannedBuffer: Uint8Array | undefined
     if (route.scan && hasBody) {
@@ -565,8 +676,16 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
     }
 
     const pool = route.upstreamPool
+    let connReleased = false
+    const releaseActiveConn = (): void => {
+      if (pool && !connReleased) {
+        connReleased = true
+        upstream.activeConnections = Math.max(0, upstream.activeConnections - 1)
+      }
+    }
     if (pool)
       upstream.activeConnections++
+
     try {
       const res = await proxyViaPool({
         hostPort: targetHost,
@@ -574,71 +693,87 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
         path: `${targetPath}${search}`,
         reqHeaders: req.headers,
         forwardedHost: hostname,
+        forwardedProto,
         clientIp,
         originOverride,
         body: forwardBody,
+        bufferedBody: scannedBuffer,
         signal: req.signal,
       })
       if (pool)
         markSuccess(pool, upstream)
-      return await applyImgxTransform(req, pathname, search, route.imgx, res, verbose)
+      const transformed = await applyImgxTransform(req, pathname, search, route.imgx, res, verbose)
+      return pool ? trackStreamingActiveConn(transformed, releaseActiveConn) : transformed
     }
     catch (err) {
-      // Upstream stalled past the configured timeout → 504 (no fetch retry — it
-      // would just stall again).
       if (err === TIMEOUT) {
+        releaseActiveConn()
         debugLog('request', `Upstream timeout for ${hostname}`, verbose)
         if (pool)
           markFailure(pool, upstream)
         return new Response('Gateway Timeout', { status: 504 })
       }
-      // Pool saturated: every connection to this upstream is busy and the wait
-      // for a free slot timed out. Fail fast and loud (503) instead of parking
-      // the request forever — a parked request with no response is what made the
-      // listener appear "wedged" in production. Saturation isn't a liveness
-      // failure, so it does not count against the upstream's passive health.
       if (err === POOL_BUSY) {
+        releaseActiveConn()
         debugLog('request', `Upstream pool saturated for ${hostname}`, verbose)
         return new Response('Service Unavailable', { status: 503, headers: { 'retry-after': '1' } })
       }
-      if (err === FALLBACK || !hasBody) {
+      // Only defer to fetch() when the pool intentionally declined the request
+      // (FALLBACK) — never bypass framing/DoS errors (`head.malformed`, header cap).
+      if (err === FALLBACK) {
         try {
           const headers = new Headers(req.headers)
+          for (const field of connectionOptions(headers.get('connection') ?? ''))
+            headers.delete(field)
+          for (const field of HOP_BY_HOP)
+            headers.delete(field)
           headers.set('host', targetHost)
           headers.set('x-forwarded-for', clientIp)
           headers.set('x-real-ip', clientIp)
-          headers.set('x-forwarded-proto', 'https')
+          headers.set('x-forwarded-proto', forwardedProto)
           headers.set('x-forwarded-host', hostname)
           if (originOverride !== undefined)
             headers.set('origin', originOverride)
+
+          const timeoutMs = upstreamTimeoutMsFromEnv()
+          const signals: AbortSignal[] = []
+          if (req.signal)
+            signals.push(req.signal)
+          if (timeoutMs > 0)
+            signals.push(AbortSignal.timeout(timeoutMs))
+          const fetchSignal = signals.length > 1
+            ? AbortSignal.any(signals)
+            : signals[0]
+
           const res = await fetch(`http://${targetHost}${targetPath}${search}`, {
             method: req.method,
             headers,
             body: scannedBuffer ?? forwardBody,
             redirect: 'manual',
-            // Forward the encoded wire body with its Content-Encoding header.
-            // Bun otherwise decodes it here and the client tries to decode it again.
             decompress: false,
+            signal: fetchSignal,
           })
           if (pool)
             markSuccess(pool, upstream)
-          return await applyImgxTransform(req, pathname, search, route.imgx, forwardFetchResponse(res), verbose)
+          const forwarded = forwardFetchResponse(res)
+          const transformed = await applyImgxTransform(req, pathname, search, route.imgx, forwarded, verbose)
+          return pool ? trackStreamingActiveConn(transformed, releaseActiveConn) : transformed
         }
         catch (fetchErr) {
+          releaseActiveConn()
           debugLog('request', `Proxy error for ${hostname}: ${fetchErr}`, verbose)
           if (pool)
             markFailure(pool, upstream)
-          return new Response(`Proxy Error: ${fetchErr}`, { status: 502 })
+          if (fetchErr instanceof DOMException && fetchErr.name === 'TimeoutError')
+            return new Response('Gateway Timeout', { status: 504 })
+          return new Response(verbose ? `Proxy Error: ${fetchErr}` : 'Bad Gateway', { status: 502 })
         }
       }
+      releaseActiveConn()
       debugLog('request', `Proxy error for ${hostname}: ${err}`, verbose)
       if (pool)
         markFailure(pool, upstream)
-      return new Response(`Proxy Error: ${err}`, { status: 502 })
-    }
-    finally {
-      if (pool)
-        upstream.activeConnections--
+      return new Response(verbose ? `Proxy Error: ${err}` : 'Bad Gateway', { status: 502 })
     }
   }
 
@@ -669,46 +804,100 @@ export function createProxyWebSocketHandler(verbose?: boolean) {
   const state = new WeakMap<ServerWebSocket<WsData>, WsState>()
   const maxPendingBytes = wsPendingCapBytes()
 
+  const releaseWsState = (st: WsState): void => {
+    if (st.connectTimer) {
+      clearTimeout(st.connectTimer)
+      st.connectTimer = null
+    }
+    if (!st.released && st.pool && st.upstreamState) {
+      st.released = true
+      st.upstreamState.activeConnections = Math.max(0, st.upstreamState.activeConnections - 1)
+    }
+  }
+
   return {
     open(ws: ServerWebSocket<WsData>): void {
-      const { targetUrl, forwardHeaders } = ws.data
+      const { targetUrl, forwardHeaders, pool, upstreamState } = ws.data
       let upstream: WebSocket
       try {
-        // Bun's WebSocket accepts a `headers` option (control-channel auth etc.)
-        // that the DOM lib's constructor type doesn't model — describe that
-        // extended constructor precisely instead of falling back to `any`.
         type BunWebSocketCtor = new (_url: string | URL, _options?: { headers?: Record<string, string> }) => WebSocket
         upstream = new (WebSocket as unknown as BunWebSocketCtor)(targetUrl, { headers: forwardHeaders })
       }
       catch (err) {
         debugLog('ws', `failed to open upstream ${targetUrl}: ${err}`, verbose)
-        ws.close(1011, 'upstream connect failed')
+        if (pool && upstreamState)
+          markFailure(pool, upstreamState)
+        safeCloseClientWs(ws, 1011, 'upstream connect failed')
         return
       }
       upstream.binaryType = 'arraybuffer'
-      const st: WsState = { upstream, upstreamOpen: false, pending: [], pendingBytes: 0 }
+      if (pool && upstreamState)
+        upstreamState.activeConnections++
+
+      const st: WsState = {
+        upstream,
+        upstreamOpen: false,
+        pending: [],
+        pendingBytes: 0,
+        connectTimer: null,
+        pool,
+        upstreamState,
+        released: false,
+      }
+      st.connectTimer = setTimeout(() => {
+        st.connectTimer = null
+        if (!st.upstreamOpen) {
+          debugLog('ws', `upstream connect timed out for ${targetUrl}`, verbose)
+          if (st.pool && st.upstreamState)
+            markFailure(st.pool, st.upstreamState)
+          releaseWsState(st)
+          state.delete(ws)
+          safeCloseClientWs(ws, 1011, 'upstream connect timeout')
+          safeCloseUpstreamWs(upstream, 1011, 'connect timeout')
+        }
+      }, WS_CONNECT_TIMEOUT_MS)
+      st.connectTimer.unref?.()
       state.set(ws, st)
 
       upstream.addEventListener('open', () => {
+        if (st.connectTimer) {
+          clearTimeout(st.connectTimer)
+          st.connectTimer = null
+        }
         st.upstreamOpen = true
-        for (const frame of st.pending)
-          upstream.send(frame)
+        if (st.pool && st.upstreamState)
+          markSuccess(st.pool, st.upstreamState)
+        for (const frame of st.pending) {
+          if (upstream.readyState !== WebSocket.OPEN)
+            break
+          try {
+            upstream.send(frame)
+          }
+          catch {
+            break
+          }
+        }
         st.pending = []
         st.pendingBytes = 0
       })
       upstream.addEventListener('message', (ev: MessageEvent) => {
-        // Forward both binary (ArrayBuffer) and text frames to the client.
-        // `binaryType` is 'arraybuffer', so `ev.data` is `string | ArrayBuffer`.
-        ws.send(ev.data as string | ArrayBuffer)
+        try {
+          ws.send(ev.data as string | ArrayBuffer)
+        }
+        catch { /* client socket already closing */ }
       })
       upstream.addEventListener('close', (ev: CloseEvent) => {
-        try { ws.close(ev.code || 1000, ev.reason || '') }
-        catch { /* already closing */ }
+        releaseWsState(st)
+        state.delete(ws)
+        safeCloseClientWs(ws, ev.code, ev.reason)
       })
       upstream.addEventListener('error', () => {
         debugLog('ws', `upstream error for ${targetUrl}`, verbose)
-        try { ws.close(1011, 'upstream error') }
-        catch { /* already closing */ }
+        if (!st.upstreamOpen && st.pool && st.upstreamState)
+          markFailure(st.pool, st.upstreamState)
+        releaseWsState(st)
+        state.delete(ws)
+        safeCloseClientWs(ws, 1011, 'upstream error')
       })
     },
 
@@ -718,19 +907,25 @@ export function createProxyWebSocketHandler(verbose?: boolean) {
         return
       const frame = typeof message === 'string' ? message : new Uint8Array(message)
       if (st.upstreamOpen) {
-        st.upstream.send(frame)
+        if (st.upstream.readyState === WebSocket.OPEN) {
+          try {
+            st.upstream.send(frame)
+          }
+          catch {
+            releaseWsState(st)
+            state.delete(ws)
+            safeCloseClientWs(ws, 1011, 'upstream send failed')
+          }
+        }
         return
       }
-      // Upstream not open yet — buffer, but bound the buffer: a fast client (or an
-      // upstream that never opens) must not grow `pending` until the gateway OOMs.
       const size = typeof frame === 'string' ? Buffer.byteLength(frame) : frame.byteLength
       if (st.pendingBytes + size > maxPendingBytes) {
         debugLog('ws', `pending buffer would exceed ${maxPendingBytes}B before upstream open; closing socket`, verbose)
-        try { ws.close(1009, 'buffer limit') }
-        catch { /* already closing */ }
-        try { st.upstream.close(1011, 'client buffer overflow') }
-        catch { /* already closing */ }
+        releaseWsState(st)
         state.delete(ws)
+        safeCloseClientWs(ws, 1009, 'buffer limit')
+        safeCloseUpstreamWs(st.upstream, 1011, 'client buffer overflow')
         return
       }
       st.pending.push(frame)
@@ -741,9 +936,9 @@ export function createProxyWebSocketHandler(verbose?: boolean) {
       const st = state.get(ws)
       if (!st)
         return
+      releaseWsState(st)
       state.delete(ws)
-      try { st.upstream.close(code || 1000, reason || '') }
-      catch { /* already closed */ }
+      safeCloseUpstreamWs(st.upstream, code, reason)
     },
   }
 }
