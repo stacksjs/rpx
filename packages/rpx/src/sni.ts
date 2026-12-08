@@ -11,6 +11,7 @@ import { X509Certificate, createPrivateKey } from 'node:crypto'
 import * as fsp from 'node:fs/promises'
 import * as path from 'node:path'
 import * as tlsx from '@stacksjs/tlsx'
+import { matchesWildcard } from './host-match'
 import { log } from './logger'
 import { debugLog } from './utils'
 
@@ -199,6 +200,9 @@ export function serverNameFromCertFilename(filename: string): string | null {
   const base = filename.slice(0, -'.crt'.length).trim().toLowerCase()
   if (base.length === 0)
     return null
+  // Never treat Root CA or per-domain CA bundle files as SNI server certs.
+  if (base === 'rpx-root-ca' || base.endsWith('.ca'))
+    return null
   if (base.startsWith('_wildcard.')) {
     const apex = base.slice('_wildcard.'.length)
     if (!apex || apex.startsWith('.') || !apex.includes('.'))
@@ -217,6 +221,21 @@ async function readPair(serverName: string, certPath: string, keyPath: string, v
     // Validate PEM + key-pair integrity before handing to Bun.serve so one
     // corrupt or half-written tenant cert cannot crash the whole gateway.
     const x509 = new X509Certificate(cert)
+    // Reject Root CA certs (CA:TRUE) unless it is a self-signed server cert
+    // explicitly issued for this exact FQDN serverName.
+    if (x509.ca) {
+      const matchesServer = serverName.includes('.')
+        && (Boolean(x509.checkHost(serverName)) || x509.subject.toLowerCase().includes(`cn=${serverName.toLowerCase()}`))
+      if (!matchesServer) {
+        log.warn(`rpx: skipping ${serverName} — certificate is a CA cert (CA:TRUE), not a leaf server cert`)
+        return null
+      }
+    }
+    const notAfter = new Date(x509.validTo).getTime()
+    if (Number.isNaN(notAfter) || notAfter <= Date.now()) {
+      log.warn(`rpx: skipping ${serverName} — certificate is expired (${x509.validTo})`)
+      return null
+    }
     if (!x509.checkPrivateKey(createPrivateKey(key))) {
       log.warn(`rpx: skipping ${serverName} — private key does not match certificate`)
       return null
@@ -229,12 +248,18 @@ async function readPair(serverName: string, certPath: string, keyPath: string, v
   }
 }
 
-/**
- * Build the SNI TLS array from a {@link ProductionTlsConfig}. Reads PEM files
- * from an explicit `domains` map and/or a `certsDir` convention. Files that
- * can't be read are skipped (logged in verbose mode). Returns `[]` when nothing
- * usable is found so the caller can fall back to the dev cert flow.
- */
+function serverNameMatchesDiscovered(serverName: string, discovered: Set<string>): boolean {
+  if (discovered.has(serverName))
+    return true
+  if (serverName.startsWith('*.')) {
+    for (const host of discovered) {
+      if (matchesWildcard(host, serverName))
+        return true
+    }
+  }
+  return false
+}
+
 export async function buildSniTlsConfig(cfg: ProductionTlsConfig, verbose?: boolean): Promise<SniTlsEntry[]> {
   const bySrvName = new Map<string, DomainCert>()
   const discoveredServerNames = cfg.certsDirServerNames
@@ -244,7 +269,7 @@ export async function buildSniTlsConfig(cfg: ProductionTlsConfig, verbose?: bool
   if (cfg.certsDir) {
     let names: string[] = []
     try {
-      names = await fsp.readdir(cfg.certsDir)
+      names = (await fsp.readdir(cfg.certsDir)).sort()
     }
     catch (err) {
       debugLog('sni', `certsDir read failed (${cfg.certsDir}): ${(err as Error).message}`, verbose)
@@ -253,7 +278,7 @@ export async function buildSniTlsConfig(cfg: ProductionTlsConfig, verbose?: bool
       const serverName = serverNameFromCertFilename(name)
       if (!serverName)
         continue
-      if (discoveredServerNames && !discoveredServerNames.has(serverName))
+      if (discoveredServerNames && !serverNameMatchesDiscovered(serverName, discoveredServerNames))
         continue
       const base = name.slice(0, -'.crt'.length)
       bySrvName.set(serverName, {
