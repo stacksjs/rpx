@@ -50,7 +50,7 @@ jobs:
           echo "ref=refs/tags/$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ steps.resolve-tag.outputs.ref }}
           fetch-depth: 0
