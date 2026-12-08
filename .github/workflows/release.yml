@@ -5,55 +5,162 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to publish (e.g. v0.11.66)'
+        required: true
+        type: string
+      dry_run:
+        description: 'Run verification, build, and Pantry dry-run without uploading'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.tag || '' }}
+  cancel-in-progress: false
 
 jobs:
-  npm:
+  release:
     runs-on: ubuntu-latest
     permissions:
       contents: write
       id-token: write
 
     steps:
+      - name: Resolve release tag
+        id: resolve-tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Error: release tag must match vX.Y.Z (got '$TAG')" >&2
+            exit 1
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "ref=refs/tags/$TAG" >> "$GITHUB_OUTPUT"
+
       - name: Checkout
         uses: actions/checkout@v6
         with:
+          ref: ${{ steps.resolve-tag.outputs.ref }}
           fetch-depth: 0
 
       - name: Setup Pantry
         uses: home-lang/pantry/packages/action@main
 
       - name: Install Dependencies
-        run: bun install
+        run: pantry install
 
-      # The release has advertised these five zips since the workflow was
-      # written, but nothing produced them: action-releaser skips missing files
-      # without complaint, so every release shipped an empty downloads section
-      # and no job ever failed. The Linux binaries are what ts-cloud boxes and
-      # the Raspberry Pi gateway download, so they must fail the release loudly
-      # (no continue-on-error) rather than vanish again. Runs BEFORE publish so
-      # a broken build leaves nothing half-released.
+      - name: Verify Tag Matches Package Versions
+        env:
+          RELEASE_TAG: ${{ steps.resolve-tag.outputs.tag }}
+        run: |
+          bun -e '
+            const fs = require("node:fs")
+            const expected = process.env.RELEASE_TAG.replace(/^v/, "")
+            for (const pkgPath of ["packages/rpx/package.json", "packages/bun-plugin/package.json", "packages/vite-plugin/package.json"]) {
+              const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"))
+              if (pkg.version !== expected) {
+                console.error(`Version mismatch in ${pkgPath}: expected ${expected}, found ${pkg.version}`)
+                process.exit(1)
+              }
+            }
+            console.log(`Verified all publishable packages are at version ${expected}`)
+          '
+
+      - name: Lint
+        run: pantry run lint
+
+      - name: Typecheck
+        run: pantry run typecheck
+
+      - name: Unit Test
+        run: pantry run test
+
+      - name: Build Packages
+        run: pantry run build
+
+      # Linux binaries are what ts-cloud boxes and the Raspberry Pi gateway
+      # download, so they must fail the release loudly rather than vanish.
+      # Runs BEFORE publish so a broken build leaves nothing half-released.
       - name: Compile Linux binaries
-        run: bun run build:binaries linux-x64 linux-arm64
+        run: pantry run build:binaries linux-x64 linux-arm64
 
-      # Cross-compiling the macOS and Windows binaries pulls those Bun runtimes
+      # Cross-compiling macOS and Windows binaries pulls those Bun runtimes
       # from the network; a hiccup there is a warning, not a blocked release.
       - name: Compile macOS and Windows binaries
         continue-on-error: true
-        run: bun run build:binaries windows-x64 darwin-x64 darwin-arm64
+        run: pantry run build:binaries windows-x64 darwin-x64 darwin-arm64
 
-      - name: Publish
-        run: pantry publish --npm --access public
+      - name: Collect Release Binary Archives
+        id: binaries
+        run: |
+          for required in ./packages/rpx/bin/rpx-linux-x64.zip ./packages/rpx/bin/rpx-linux-arm64.zip; do
+            if [[ ! -f "$required" ]]; then
+              echo "Error: required release archive missing: $required" >&2
+              exit 1
+            fi
+          done
+
+          FILES=""
+          for candidate in \
+            ./packages/rpx/bin/rpx-linux-x64.zip \
+            ./packages/rpx/bin/rpx-linux-arm64.zip \
+            ./packages/rpx/bin/rpx-windows-x64.zip \
+            ./packages/rpx/bin/rpx-darwin-x64.zip \
+            ./packages/rpx/bin/rpx-darwin-arm64.zip; do
+            if [[ -f "$candidate" ]]; then
+              if [[ -n "$FILES" ]]; then
+                FILES="${FILES},${candidate}"
+              else
+                FILES="${candidate}"
+              fi
+            fi
+          done
+
+          echo "files=$FILES" >> "$GITHUB_OUTPUT"
+          echo "Release archives: $FILES"
+
+      - name: Publish to Pantry Registry
+        env:
+          PANTRY_TOKEN: ${{ secrets.PANTRY_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run == true }}
+        run: |
+          ARGS=(--access public --ignore-scripts)
+          if [[ "$DRY_RUN" == "true" ]]; then
+            ARGS+=(--dry-run)
+          fi
+          pantry publish "${ARGS[@]}" ./packages/rpx ./packages/bun-plugin ./packages/vite-plugin
+
+      - name: Publish to npm and Create GitHub Release via Pantry
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-
-      - name: Create GitHub Release
-        uses: stacksjs/action-releaser@v1.2.9
-        with:
-          files: |
-            ./packages/rpx/bin/rpx-linux-x64.zip
-            ./packages/rpx/bin/rpx-linux-arm64.zip
-            ./packages/rpx/bin/rpx-windows-x64.zip
-            ./packages/rpx/bin/rpx-darwin-x64.zip
-            ./packages/rpx/bin/rpx-darwin-arm64.zip
-        env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REF_NAME: ${{ steps.resolve-tag.outputs.tag }}
+          RELEASE_FILES: ${{ steps.binaries.outputs.files }}
+          DRY_RUN: ${{ inputs.dry_run == true }}
+        run: |
+          ARGS=(--npm --access public --ignore-scripts)
+          if [[ "$DRY_RUN" == "true" ]]; then
+            ARGS+=(--dry-run)
+          else
+            ARGS+=(--github-release --files "$RELEASE_FILES")
+          fi
+          pantry publish "${ARGS[@]}" ./packages/rpx ./packages/bun-plugin ./packages/vite-plugin
+
+      - name: Verify GitHub Release
+        if: inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.resolve-tag.outputs.tag }}
+        run: gh release view "$RELEASE_TAG" --json tagName,url,assets

@@ -122,7 +122,7 @@ jobs:
             sh -c 'uname -m && (command -v openssl >/dev/null || (apt-get update -qq && apt-get install -y -qq openssl >/dev/null)) && bun install && find packages/rpx/test -name "*.test.ts" ! -name "utils.test.ts" ! -name "cli.test.ts" ! -name "daemon.test.ts" -print0 | xargs -0 bun test'
 
   publish-commit:
-    needs: [lint, typecheck, test]
+    needs: [lint, typecheck, test, dataplane]
     runs-on: ubuntu-latest
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PANTRY_PUBLISH_COMMITS == 'true'
 
@@ -135,12 +135,15 @@ jobs:
         uses: home-lang/pantry/packages/action@main
 
       - name: Install Dependencies
-        run: bun install
+        run: pantry install
 
       - name: Build
-        run: bun run build
+        run: pantry run build
 
       - name: Publish Commit
-        run: pantry publish:commit './packages/rpx' && pantry publish:commit './packages/bun-plugin' && pantry publish:commit './packages/vite-plugin'
+        run: |
+          pantry publish:commit --compact ./packages/rpx
+          pantry publish:commit --compact ./packages/bun-plugin
+          pantry publish:commit --compact ./packages/vite-plugin
         env:
           PANTRY_TOKEN: ${{ secrets.PANTRY_TOKEN }}
