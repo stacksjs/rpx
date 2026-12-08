@@ -16,6 +16,8 @@ export interface ResolvedStaticRoute {
   spa: boolean
   pathRewriteStyle: PathRewriteStyle
   maxAge: number
+  /** Whether fingerprinted files get {@link IMMUTABLE_CACHE_CONTROL}. */
+  immutable: boolean
   cleanUrls: boolean
   dotfiles?: 'deny' | 'allow'
 }
@@ -25,12 +27,13 @@ export function resolveStaticRoute(
   cleanUrls: boolean,
 ): ResolvedStaticRoute {
   if (typeof cfg === 'string')
-    return { dir: cfg, spa: false, pathRewriteStyle: 'directory', maxAge: 0, cleanUrls }
+    return { dir: cfg, spa: false, pathRewriteStyle: 'directory', maxAge: 0, immutable: true, cleanUrls }
   const resolved: ResolvedStaticRoute = {
     dir: cfg.dir,
     spa: cfg.spa ?? false,
     pathRewriteStyle: cfg.pathRewriteStyle ?? 'directory',
     maxAge: cfg.maxAge ?? 0,
+    immutable: cfg.immutable ?? true,
     cleanUrls,
   }
   if (cfg.dotfiles !== undefined)
@@ -73,6 +76,96 @@ const MIME_TYPES: Record<string, string> = {
 export function contentTypeFor(filePath: string): string {
   const ext = path.extname(filePath).toLowerCase()
   return MIME_TYPES[ext] ?? 'application/octet-stream'
+}
+
+/** What a fingerprinted file is answered with: a year, and no revalidation. */
+export const IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable'
+
+/**
+ * Does this file name carry a content hash?
+ *
+ * A yes pins the file in every browser that fetched it for a year, with no
+ * revalidation, so a wrong yes is the expensive mistake: a file that is edited
+ * in place under a name that merely looks hashed stays stale for returning
+ * visitors, and nothing the site does afterwards can reach them. A wrong no
+ * only costs a conditional request. The test therefore prefers missing a real
+ * hash to matching a plain name.
+ *
+ * A hash is a run of lower-case hex characters that holds BOTH a digit and a
+ * letter, in one of two positions:
+ *
+ *  - 16 or more characters, anywhere in the name, with the start of the name,
+ *    `.` or `-` before it and `.` or `-` after it. Covers
+ *    `modules.8f7da24a224231bd.js`, `logo.stx-0f3a9c1d2b4e5f60.svg`,
+ *    `52ab09cd31ef7786.js`, `main-0a1b2c3d4e5f6071.js` and stx image variants
+ *    such as `social-20e2b1dc-fe6fcbc823ccc340-960.webp`, where a width
+ *    follows the hash. Sixteen, not twelve, because twelve hex characters is
+ *    the length of identifiers: the last group of a UUID, and the photo id in
+ *    `photo-1522202176988-66273c2fd55f.jpg`. An id names a thing, not its
+ *    bytes, and the file behind it can be re-encoded under the same name.
+ *  - 8 to 15 characters, only as the last part before the extension and only
+ *    after a `.`: `runtime.74fd0096.js`, `css.b163766b.css`,
+ *    `site.1b80b60bb64c.css`. A run that short after a `-` is NOT a hash,
+ *    because that is where plain names put a word or an id:
+ *    `menu-cafe2024.pdf`, `flyer-2026dec08.pdf` and `sheet-a1234567.pdf` are
+ *    all 8 or 9 hex characters with a digit and a letter.
+ *
+ * What the remaining conditions rule out:
+ *
+ *  - digit AND letter: `report-20261208.pdf`, `access.20261208.log`, epoch
+ *    timestamps and order numbers are digits only; `deadbeef` and `facade` are
+ *    letters only. A real 8-character hash is all digits about 1 time in 40.
+ *  - lower case: every bundler that writes hex writes it lower case; upper
+ *    case is camera and product codes (`IMG.0A1B2C3D.JPG`).
+ *  - a short run that spells `dec` or `feb`, the two month abbreviations made
+ *    of hex letters (`minutes.2026dec08.pdf`). Costs about 1 real 8-character hash in 340.
+ *  - `.html` and `.htm` are never fingerprinted, whatever the name: a page is
+ *    the entry point that names the hashed files, so it has to stay fresh.
+ *
+ * stx and Stacks use a looser `[.-]<8+ hex>.<ext>` for their own servers,
+ * where they wrote every file being served. rpx serves directories it knows
+ * nothing about, hence the tighter rule here.
+ *
+ * Deliberately NOT recognised: hashes that are not hex. Bun's bundler writes
+ * `[name]-[hash]` with 8 characters of a 32-letter alphabet (`a-yx502bp2.js`),
+ * esbuild 8 of upper-case base32 (`chunk-K7QZ3M2A.js`), and Vite and Rollup 8
+ * of base64url (`index-BSbC0ByJ.js`). Eight characters of an alphabet that
+ * wide also spell `og-1200x630.png`, `team2024` and `chapter1` (all three are
+ * valid Bun and Vite hashes), so a name test cannot tell those from plain
+ * files. They keep the route's `maxAge` behaviour.
+ */
+const LONG_HASH_RE = /(?:^|[.-])([0-9a-f]{16,})(?=[.-])/g
+const SHORT_HASH_RE = /\.([0-9a-f]{8,15})\.[^.]+$/
+const HEX_MONTH_RE = /dec|feb/
+
+function mixesDigitsAndLetters(run: string): boolean {
+  return /\d/.test(run) && /[a-f]/.test(run)
+}
+
+export function isFingerprinted(filePath: string): boolean {
+  const name = path.basename(filePath)
+  const ext = path.extname(name).toLowerCase()
+  if (ext === '' || ext === '.html' || ext === '.htm')
+    return false
+
+  for (const match of name.matchAll(LONG_HASH_RE)) {
+    if (mixesDigitsAndLetters(match[1]!))
+      return true
+  }
+
+  const short = SHORT_HASH_RE.exec(name)?.[1]
+  return short !== undefined && mixesDigitsAndLetters(short) && !HEX_MONTH_RE.test(short)
+}
+
+/**
+ * `Cache-Control` for one served file. Fingerprinted files get a year and
+ * `immutable` unless the route opted out; everything else gets the route's
+ * `maxAge`, or `no-cache` when that is 0.
+ */
+export function cacheControlFor(filePath: string, route: Pick<ResolvedStaticRoute, 'maxAge' | 'immutable'>): string {
+  if (route.immutable && isFingerprinted(filePath))
+    return IMMUTABLE_CACHE_CONTROL
+  return route.maxAge > 0 ? `public, max-age=${route.maxAge}` : 'no-cache'
 }
 
 /**
@@ -423,10 +516,6 @@ export async function serveStaticFile(
     return new Response(isHead ? null : 'Not Found', { status: 404 })
   }
 
-  const cacheControl = route.maxAge > 0
-    ? `public, max-age=${route.maxAge}`
-    : 'no-cache'
-
   // Try the primary resolved candidate first, then fallback to:
   //  - `<candidate>/index.html` (handles dot-named directories like `/v1.0`),
   //  - exact extensionless file `<dir>/<rel>` (e.g. `/.well-known/apple-app-site-association`, `/LICENSE`).
@@ -445,7 +534,9 @@ export async function serveStaticFile(
     if (checked.status === 'forbidden')
       return new Response(isHead ? null : 'Forbidden', { status: 403 })
     if (checked.status === 'ok')
-      return buildStaticFileResponse(checked.file, cacheControl, req, candidate)
+      // Judged by the name the URL resolved to, not the symlink target: that is
+      // the name the browser caches under.
+      return buildStaticFileResponse(checked.file, cacheControlFor(candidate, route), req, candidate)
   }
 
   // SPA fallback: serve the root index.html so client-side routing works.

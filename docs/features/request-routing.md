@@ -110,6 +110,53 @@ For a **static** route the mount prefix is stripped before file resolution
 by default (the app still sees `/api/...`), opt into stripping with
 `stripBasePathPrefix: true`.
 
+### Caching of static files
+
+A static route answers each file with one of two `Cache-Control` values:
+
+| File | `Cache-Control` |
+|---|---|
+| Name carries a content hash (`app.3b6e38bf.js`) | `public, max-age=31536000, immutable` |
+| Everything else, HTML included | `public, max-age=<maxAge>`, or `no-cache` when `maxAge` is `0` (the default) |
+
+`no-cache` lets a browser keep its copy but makes it revalidate on every use, so
+a redeploy shows up at once. A hashed file never needs that: new content gets a
+new name, so it is safe to keep for a year.
+
+A name counts as hashed when it holds a run of lower-case hex characters with at
+least one digit and one letter, either:
+
+- 16 or more characters, set off by `.` or `-` (or starting the name):
+  `modules.8f7da24a224231bd.js`, `main-0a1b2c3d4e5f6071.js`,
+  `logo.stx-0f3a9c1d2b4e5f60.svg`, `social-20e2b1dc-fe6fcbc823ccc340-960.webp`
+- 8 to 15 characters, after a `.` and right before the extension:
+  `runtime.74fd0096.js`, `site.1b80b60bb64c.css`
+
+The test is strict on purpose, because a wrong match pins a file that can change
+in browsers for a year. These stay on the route default:
+
+| Name | Why it is not a hash |
+|---|---|
+| `report-20261208.pdf`, `access.20261208.log` | digits only |
+| `menu-cafe2024.pdf`, `flyer-2026dec08.pdf` | short run after a dash |
+| `minutes.2026dec08.pdf` | spells a month |
+| `photo-1522202176988-66273c2fd55f.jpg`, a UUID | 12 characters is an id, not a hash |
+| `index-14z59p7m.js` (Bun), `chunk-K7QZ3M2A.js` (esbuild), `index-BSbC0ByJ.js` (Vite, Rollup) | not hex: `og-1200x630.png` fits the same alphabet |
+| `page.3b6e38bf.html` | HTML never qualifies |
+
+stx static builds are recognised: `/_stx/*.<hash>.js` and `.css`, the
+`.stx-<hash>` public-asset aliases and the image variants. An 8-character hash
+that happens to be all digits, about 1 in 40, falls back to the route default.
+bunpress writes no hashed files, so a bunpress site is served entirely on the
+route default.
+
+To turn the rule off for a directory whose files look hashed but are edited in
+place:
+
+```ts
+{ to: 'files.example.com', static: { dir: '/srv/files', immutable: false } }
+```
+
 ### Wildcard Subdomains
 
 Route wildcard subdomains:

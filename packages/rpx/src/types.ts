@@ -47,9 +47,19 @@ export interface StaticRouteConfig {
    */
   pathRewriteStyle?: PathRewriteStyle
   /**
-   * `Cache-Control` max-age (seconds) for served files. Default: `0`.
+   * `Cache-Control` max-age (seconds) for served files. Default: `0`, which
+   * sends `no-cache` (browsers keep a copy but revalidate it on every use).
+   * Fingerprinted files are answered separately, see {@link immutable}.
    */
   maxAge?: number
+  /**
+   * Answer files whose name carries a content hash (`app.3b6e38bf.js`,
+   * `modules.8f7da24a224231bd.js`) with
+   * `Cache-Control: public, max-age=31536000, immutable`, whatever `maxAge`
+   * says. HTML never qualifies. Set to `false` when a directory holds files
+   * that look hashed but are edited in place. Default: `true`.
+   */
+  immutable?: boolean
   /**
    * Whether hidden dot-prefixed segments (e.g. `.env`, `.git`) may be served.
    * `.well-known` is always allowed. Default: `'deny'`.
