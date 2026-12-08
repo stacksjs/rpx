@@ -35,7 +35,14 @@ if (unknown.length > 0) {
 }
 const targets = requested.length > 0 ? TARGETS.filter(t => requested.includes(t.id)) : TARGETS
 
-const outDir = path.resolve('packages/rpx/bin')
+if (!Bun.which('zip')) {
+  console.error('error: `zip` binary not found in PATH')
+  process.exit(1)
+}
+
+const repoRoot = path.resolve(import.meta.dir, '..')
+const cliEntry = path.join(repoRoot, 'packages/rpx/bin/cli.ts')
+const outDir = path.join(repoRoot, 'packages/rpx/bin')
 mkdirSync(outDir, { recursive: true })
 
 let failed = 0
@@ -46,15 +53,15 @@ for (const target of targets) {
   const compile = Bun.spawnSync([
     'bun',
     'build',
-    'packages/rpx/bin/cli.ts',
+    '--production',
+    cliEntry,
     '--compile',
-    '--minify',
     '--external',
     '@zig-utils/anti-virus',
     `--target=${target.bun}`,
     '--outfile',
     binary,
-  ], { stdout: 'inherit', stderr: 'inherit' })
+  ], { cwd: repoRoot, stdout: 'inherit', stderr: 'inherit' })
 
   if (compile.exitCode !== 0) {
     console.error(`FAIL ${target.name}: compile failed`)
@@ -66,6 +73,7 @@ for (const target of targets) {
   // rather than packages/rpx/bin/... paths.
   rmSync(zip, { force: true })
   const archive = Bun.spawnSync(['zip', '-j', '-q', zip, binary], { stdout: 'inherit', stderr: 'inherit' })
+  rmSync(binary, { force: true })
   if (archive.exitCode !== 0) {
     console.error(`FAIL ${target.name}: zip failed`)
     failed++

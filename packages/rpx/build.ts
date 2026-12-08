@@ -1,7 +1,9 @@
 import { dts } from 'bun-plugin-dtsx'
-import { chmod, readFile } from 'node:fs/promises'
+import { chmod, readFile, rm } from 'node:fs/promises'
 
 console.log('Building...')
+
+await rm('./dist', { recursive: true, force: true })
 
 const libBuild = await Bun.build({
   entrypoints: ['./src/index.ts'],

@@ -1,6 +1,9 @@
 import { dts } from 'bun-plugin-dtsx'
+import { rm } from 'node:fs/promises'
 
 console.log('Building bun-plugin...')
+
+await rm('./dist', { recursive: true, force: true })
 
 const result = await Bun.build({
   entrypoints: ['./src/index.ts'],
