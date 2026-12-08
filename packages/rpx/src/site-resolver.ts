@@ -152,19 +152,24 @@ const defaultProbes: ResolverProbes = {
   },
 }
 
-/** Expand a leading `~` (or `~/…`) to the resolved home directory. */
+/** Expand a leading `~`, `~/…`, or `~\…` to the resolved home directory. */
 export function expandHome(p: string, home: string): string {
   if (p === '~')
     return home
-  if (p.startsWith('~/'))
+  if (p.startsWith('~/') || p.startsWith('~\\'))
     return join(home, p.slice(2))
   return p
 }
 
-/** Strip the port from a Host header value (`a.localhost:443` → `a.localhost`). */
+/** Strip the port from a Host header value (`a.localhost:443` → `a.localhost`, `[::1]:443` → `[::1]`). */
 function hostOnly(host: string): string {
-  const colon = host.indexOf(':')
-  return (colon === -1 ? host : host.slice(0, colon)).toLowerCase()
+  const trimmed = host.trim()
+  if (trimmed.startsWith('[')) {
+    const endBracket = trimmed.indexOf(']')
+    return (endBracket === -1 ? trimmed : trimmed.slice(0, endBracket + 1)).toLowerCase()
+  }
+  const colon = trimmed.indexOf(':')
+  return (colon === -1 ? trimmed : trimmed.slice(0, colon)).toLowerCase()
 }
 
 /** A registry-safe id derived from a host (`a.localhost` → `a.localhost`), capped at 128 chars. */
@@ -319,10 +324,25 @@ function presetFromManifest(manifest: SiteManifest): SitePreset {
  * - Otherwise `null`.
  */
 export function detectProjectPreset(dir: string, deps: ResolverProbes): SitePreset | null {
-  // A hand-written manifest takes precedence over auto-detection.
+  // A hand-written manifest with `command` takes precedence over auto-detection.
+  // A partial manifest without `command` merges its overrides (env, routes, urlEnv,
+  // selfRegisters) on top of the auto-detected preset.
   const manifest = readSiteManifest(dir, deps)
   if (manifest?.command)
     return presetFromManifest(manifest)
+
+  const mergeManifest = (base: SitePreset): SitePreset => {
+    if (!manifest)
+      return base
+    const selfRegisters = manifest.selfRegisters ?? base.selfRegisters
+    return {
+      command: base.command,
+      env: manifest.env ? { ...(base.env ?? {}), ...manifest.env } : base.env,
+      urlEnv: manifest.urlEnv ?? base.urlEnv,
+      selfRegisters,
+      routes: manifest.routes ?? (selfRegisters ? undefined : base.routes),
+    }
+  }
 
   const hasBuddy = deps.fileExists(join(dir, 'buddy'))
   const pkgRaw = deps.readText(join(dir, 'package.json'))
@@ -340,7 +360,7 @@ export function detectProjectPreset(dir: string, deps: ResolverProbes): SitePres
   const isStacks = hasBuddy || Object.keys(deplist).some(name => name === 'stacks' || name.startsWith('@stacksjs/'))
 
   if (isStacks) {
-    return {
+    return mergeManifest({
       command: hasBuddy ? './buddy dev' : 'bun run dev',
       env: { STACKS_PROXY_MANAGED: '1' },
       urlEnv: ['APP_URL'],
@@ -349,14 +369,14 @@ export function detectProjectPreset(dir: string, deps: ResolverProbes): SitePres
         { path: '/api', portEnv: 'PORT_API', defaultPort: 3008, stripPrefix: false, readyGate: false },
         { path: '/docs', portEnv: 'PORT_DOCS', defaultPort: 3006, stripPrefix: true, readyGate: false },
       ],
-    }
+    })
   }
 
   if (pkg?.scripts?.dev) {
-    return {
+    return mergeManifest({
       command: 'bun run dev',
       routes: [{ path: '/', portEnv: 'PORT', defaultPort: 3000, readyGate: true }],
-    }
+    })
   }
 
   return null
@@ -379,6 +399,7 @@ export function createSiteResolver(config: OnDemandSitesConfig, deps: SiteResolv
     readText: deps.readText ?? defaultProbes.readText,
   }
   const detect = deps.detect ?? detectProjectPreset
+  const readdir = deps.readdir ?? defaultReaddir
   const home = deps.homeDir ?? homedir()
   const tlds = (config.tlds ?? DEFAULT_TLDS)
     .map(t => t.trim().replace(/^\.+/, '').toLowerCase())
@@ -405,7 +426,7 @@ export function createSiteResolver(config: OnDemandSitesConfig, deps: SiteResolv
       preset = detect(dir, probes)
       routes = preset?.routes ?? [{ path: '/', portEnv: 'PORT', defaultPort: 3000, readyGate: true }]
     }
-    const env = withUrlEnv({ ...(site.env ?? {}) }, preset?.urlEnv, host)
+    const env = withUrlEnv({ ...(preset?.env ?? {}), ...(site.env ?? {}) }, preset?.urlEnv, host)
     return {
       host,
       id: siteIdForHost(host),
@@ -419,13 +440,29 @@ export function createSiteResolver(config: OnDemandSitesConfig, deps: SiteResolv
     }
   }
 
+  function findDirCaseInsensitive(root: string, name: string): string | null {
+    const exact = join(root, name)
+    if (probes.dirExists(exact))
+      return exact
+    // Support mixed-case directory names on case-sensitive filesystems (Linux).
+    const lower = name.toLowerCase()
+    for (const entry of readdir(root)) {
+      if (entry.toLowerCase() === lower) {
+        const candidate = join(root, entry)
+        if (probes.dirExists(candidate))
+          return candidate
+      }
+    }
+    return null
+  }
+
   function fromDiscovery(host: string): ResolvedSite | null {
     const name = projectNameFromHost(host, tlds)
     if (!name)
       return null
     for (const root of roots) {
-      const dir = join(root, name)
-      if (!probes.dirExists(dir))
+      const dir = findDirCaseInsensitive(root, name)
+      if (!dir)
         continue
       const preset = detect(dir, probes)
       if (!preset)
@@ -456,11 +493,11 @@ export function createSiteResolver(config: OnDemandSitesConfig, deps: SiteResolv
   }
 }
 
-/** Default `readdir`: immediate subdirectory names of `dir`, or `[]` on error. */
+/** Default `readdir`: immediate subdirectory names (including symlinked dirs) of `dir`, or `[]` on error. */
 function defaultReaddir(dir: string): string[] {
   try {
     return readdirSync(dir, { withFileTypes: true })
-      .filter(e => e.isDirectory())
+      .filter(e => e.isDirectory() || (e.isSymbolicLink() && defaultProbes.dirExists(join(dir, e.name))))
       .map(e => e.name)
   }
   catch {
@@ -476,7 +513,9 @@ function defaultReaddir(dir: string): string[] {
  */
 export function listDiscoverableSites(config: OnDemandSitesConfig, deps: SiteResolverDeps = {}): ResolvedSite[] {
   const home = deps.homeDir ?? homedir()
-  const tlds = config.tlds ?? DEFAULT_TLDS
+  const tlds = (config.tlds ?? DEFAULT_TLDS)
+    .map(t => t.trim().replace(/^\.+/, '').toLowerCase())
+    .filter(Boolean)
   const roots = (config.roots ?? DEFAULT_ROOTS).map(r => expandHome(r, home))
   const readdir = deps.readdir ?? defaultReaddir
   const resolver = createSiteResolver(config, deps)

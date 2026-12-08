@@ -45,5 +45,16 @@ describe('renderFailedPage', () => {
   it('handles an empty log tail', async () => {
     const html = await renderFailedPage({ host: 'x.localhost', error: 'nope', logTail: '' }).text()
     expect(html).toContain('No output was captured')
+    expect(html).not.toContain('http-equiv="refresh"')
+  })
+
+  it('strips ANSI escapes and sets security headers', async () => {
+    const res = renderFailedPage({ host: 'x.localhost', error: 'err', logTail: '\x1B[31mred error\x1B[0m' })
+    expect(res.headers.get('content-security-policy')).toContain('default-src')
+    expect(res.headers.get('x-content-type-options')).toBe('nosniff')
+    expect(res.headers.get('x-frame-options')).toBe('SAMEORIGIN')
+    const html = await res.text()
+    expect(html).toContain('red error')
+    expect(html).not.toContain('\x1B[31m')
   })
 })

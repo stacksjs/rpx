@@ -5,6 +5,23 @@
  * routes are published the refresh lands on the real app instead.
  */
 
+/** Strip ANSI/VT100 terminal escape codes before displaying logs in HTML. */
+// eslint-disable-next-line no-control-regex
+const ANSI_ESCAPE_RE = /[\x1B\x9B][[()#;?]*(?:[0-9]{1,4}(?:;[0-9]{0,4})*)?[0-9A-ORZcf-nqry=><~]/g
+
+export function stripAnsi(value: string): string {
+  return value.replace(ANSI_ESCAPE_RE, '')
+}
+
+const SPLASH_SECURITY_HEADERS: Record<string, string> = {
+  'content-type': 'text/html; charset=utf-8',
+  'cache-control': 'no-store',
+  'content-security-policy': 'default-src \'none\'; style-src \'unsafe-inline\'',
+  'x-content-type-options': 'nosniff',
+  'x-frame-options': 'SAMEORIGIN',
+  'referrer-policy': 'no-referrer',
+}
+
 /** Escape the five HTML-significant characters for safe interpolation. */
 export function escapeHtml(value: string): string {
   return value
@@ -65,7 +82,8 @@ ${refresh}
  */
 export function renderStartingPage(opts: { host: string, sinceMs: number, logTail?: string }): Response {
   const seconds = Math.max(1, Math.round(opts.sinceMs / 1000))
-  const logBlock = opts.logTail ? `<pre>${escapeHtml(opts.logTail)}</pre>` : ''
+  const cleanLog = opts.logTail ? stripAnsi(opts.logTail) : ''
+  const logBlock = cleanLog ? `<pre>${escapeHtml(cleanLog)}</pre>` : ''
   const body = `
     <div class="row"><div class="spinner"></div><h1>Starting ${escapeHtml(opts.host)}…</h1></div>
     <p>rpx is booting this site's dev server on demand. This page reloads itself —
@@ -75,31 +93,31 @@ export function renderStartingPage(opts: { host: string, sinceMs: number, logTai
   return new Response(page(`Starting ${opts.host}`, body, 2), {
     status: 503,
     headers: {
-      'content-type': 'text/html; charset=utf-8',
+      ...SPLASH_SECURITY_HEADERS,
       'retry-after': '2',
-      'cache-control': 'no-store',
     },
   })
 }
 
 /**
- * The failure page (HTTP 502). Shows the tail of the site's log and keeps a slow
- * refresh so a fix + restart is picked up without a manual reload.
+ * The failure page (HTTP 502). Shows the tail of the site's log without
+ * auto-refreshing, so leaving a failed tab open cannot cause an infinite
+ * restart crash loop.
  */
 export function renderFailedPage(opts: { host: string, error: string, logTail: string }): Response {
-  const logBlock = opts.logTail
-    ? `<pre>${escapeHtml(opts.logTail)}</pre>`
+  const cleanLog = opts.logTail ? stripAnsi(opts.logTail) : ''
+  const logBlock = cleanLog
+    ? `<pre>${escapeHtml(cleanLog)}</pre>`
     : `<p>No output was captured.</p>`
   const body = `
     <div class="row"><div class="dot"></div><h1>${escapeHtml(opts.host)} failed to start</h1></div>
     <p>${escapeHtml(opts.error)}</p>
     ${logBlock}
     <p>Fix the cause and reload — rpx retries the boot on the next request.</p>`
-  return new Response(page(`${opts.host} failed`, body, 5), {
+  return new Response(page(`${opts.host} failed`, body, 0), {
     status: 502,
     headers: {
-      'content-type': 'text/html; charset=utf-8',
-      'cache-control': 'no-store',
+      ...SPLASH_SECURITY_HEADERS,
     },
   })
 }

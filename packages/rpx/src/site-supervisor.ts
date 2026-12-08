@@ -28,7 +28,7 @@ import type { ResolvedSite, SiteResolver } from './site-resolver'
 import type { RegistryEntry } from './registry'
 import type { PathRewrite } from './types'
 import { Buffer } from 'node:buffer'
-import { closeSync, fchownSync, fstatSync, openSync, readSync } from 'node:fs'
+import { closeSync, fchownSync, fstatSync, openSync, readFileSync, readSync, renameSync, statSync } from 'node:fs'
 import * as fsp from 'node:fs/promises'
 import { spawn } from 'node:child_process'
 import { homedir } from 'node:os'
@@ -133,6 +133,7 @@ const DEFAULT_POLL_INTERVAL_MS = 200
 const DEFAULT_REAP_INTERVAL_MS = 30_000
 const DEFAULT_RESTART_DELAY_MS = 3_000
 const KILL_GRACE_MS = 4_000
+const MAX_SITE_LOG_BYTES = 5 * 1024 * 1024
 
 export class SiteSupervisor {
   private readonly resolver: SiteResolver
@@ -277,6 +278,25 @@ export class SiteSupervisor {
 
   /** Boot a site: pick ports, spawn the command, and kick off the readiness loop. */
   private async start(site: ResolvedSite): Promise<SiteState> {
+    const logPath = path.join(this.rpxDir, 'sites', `${site.id}.log`)
+    const makeAbortedState = (error: string): SiteState => ({
+      site,
+      status: 'failed',
+      handle: null,
+      ports: new Map(),
+      routeIds: [],
+      startedAt: this.now(),
+      lastAccess: this.now(),
+      failedAt: this.now(),
+      error,
+      logPath,
+      exited: true,
+      ready: Promise.resolve(),
+    })
+
+    if (this.stopped)
+      return makeAbortedState('supervisor stopping')
+
     // Tell the daemon to cover this host in the dev cert now, so the splash that's
     // about to be served already has a matching certificate.
     try {
@@ -285,40 +305,45 @@ export class SiteSupervisor {
     catch { /* best-effort cert pre-warm */ }
 
     const ports = new Map<string, number>()
+    const releaseLocalPorts = () => {
+      for (const port of ports.values())
+        this.reservedPorts.delete(port)
+    }
+
     if (!site.selfRegisters) {
       // Distinct free port per env name; routes that share an env share a port.
       try {
         for (const route of site.routes) {
+          if (this.stopped) {
+            releaseLocalPorts()
+            return makeAbortedState('supervisor stopping')
+          }
           if (ports.has(route.portEnv))
             continue
           const port = await this.allocatePort(route.defaultPort ?? 3000)
           ports.set(route.portEnv, port)
+          if (this.stopped) {
+            releaseLocalPorts()
+            return makeAbortedState('supervisor stopping')
+          }
         }
       }
       catch (err) {
-        for (const port of ports.values())
-          this.reservedPorts.delete(port)
-        const state: SiteState = {
-          site,
-          status: 'failed',
-          handle: null,
-          ports: new Map(),
-          routeIds: [],
-          startedAt: this.now(),
-          lastAccess: this.now(),
-          failedAt: this.now(),
-          error: `failed to allocate port: ${(err as Error).message}`,
-          logPath: path.join(this.rpxDir, 'sites', `${site.id}.log`),
-          exited: true,
-          ready: Promise.resolve(),
-        }
-        this.sites.set(site.host, state)
+        releaseLocalPorts()
+        const state = makeAbortedState(`failed to allocate port: ${(err as Error).message}`)
+        if (!this.stopped)
+          this.sites.set(site.host, state)
         return state
       }
     }
 
-    const logPath = path.join(this.rpxDir, 'sites', `${site.id}.log`)
     await fsp.mkdir(path.dirname(logPath), { recursive: true }).catch(() => {})
+
+    // Re-check after every await so `stopAll()` racing mid-boot never spawns an orphaned server.
+    if (this.stopped) {
+      releaseLocalPorts()
+      return makeAbortedState('supervisor stopping')
+    }
 
     const env = this.buildEnv(site, ports)
     let handle: SiteProcessHandle | null = null
@@ -330,10 +355,8 @@ export class SiteSupervisor {
       startError = `failed to spawn: ${(err as Error).message}`
     }
 
-    if (startError) {
-      for (const port of ports.values())
-        this.reservedPorts.delete(port)
-    }
+    if (startError)
+      releaseLocalPorts()
 
     const state: SiteState = {
       site,
@@ -349,6 +372,13 @@ export class SiteSupervisor {
       exited: Boolean(startError),
       ready: Promise.resolve(),
     }
+
+    if (this.stopped) {
+      releaseLocalPorts()
+      await this.killProcess(state)
+      return makeAbortedState('supervisor stopping')
+    }
+
     this.sites.set(site.host, state)
 
     if (startError) {
@@ -484,14 +514,29 @@ export class SiteSupervisor {
       // reaps this route automatically (we also remove it explicitly on idle).
       pid: state.handle?.pid,
     }
-    await this.writeEntry(entry, this.registryDir, this.verbose)
+    // Record routeIds BEFORE writing to disk so concurrent `stop()` / `onProcessExit()`
+    // during `writeEntry` knows which route id to clean up.
     state.routeIds = [site.id]
+    await this.writeEntry(entry, this.registryDir, this.verbose)
+
+    // Re-check ownership after the async write so a site stopped mid-write never
+    // leaves a zombie registry entry behind.
+    if (this.stopped || state.exited || this.sites.get(site.host) !== state) {
+      await this.removeEntry(site.id, this.registryDir, this.verbose).catch(() => {})
+      return
+    }
 
     // Give the daemon's registry watcher a moment to fold the entry into its
     // routing table, so the request that triggered the boot retries into a live
     // route instead of bouncing off the splash again.
     const tableDeadline = this.now() + 2_000
-    while (this.now() < tableDeadline && !this.isHostRoutable(site.host)) {
+    while (
+      this.now() < tableDeadline
+      && !this.stopped
+      && !state.exited
+      && this.sites.get(site.host) === state
+      && !this.isHostRoutable(site.host)
+    ) {
       await delay(50)
     }
   }
@@ -516,6 +561,9 @@ export class SiteSupervisor {
     if (process.env.SUDO_USER && typeof process.getuid === 'function' && process.getuid() === 0) {
       env.USER = process.env.SUDO_USER
       env.LOGNAME = process.env.SUDO_USER
+      const sudoHome = resolveUserHome(process.env.SUDO_USER)
+      if (sudoHome)
+        env.HOME = sudoHome
     }
     Object.assign(env, site.env)
     for (const [name, port] of ports)
@@ -625,10 +673,13 @@ export class SiteSupervisor {
     }))
   }
 
-  /** Stop the reaper and every running site (daemon shutdown). */
+  /** Stop the reaper and every running or in-flight site (daemon shutdown). */
   async stopAll(): Promise<void> {
     this.stopped = true
     clearInterval(this.reaper)
+    // Wait for any in-flight `start()` calls to observe `this.stopped` and unwind.
+    if (this.starting.size > 0)
+      await Promise.allSettled([...this.starting.values()])
     await Promise.allSettled([...this.sites.keys()].map(host => this.stop(host)))
   }
 }
@@ -645,11 +696,14 @@ function delay(ms: number): Promise<void> {
  * first request compiles — before the handler is wired, which would publish the
  * route too early and bounce the first real request off a 502.
  */
-async function defaultReadinessProbe(port: number): Promise<boolean> {
+async function probeHttpOrigin(url: string): Promise<boolean> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), 2000)
+  if (typeof timer.unref === 'function')
+    timer.unref()
   try {
-    await fetch(`http://127.0.0.1:${port}/`, { signal: controller.signal, redirect: 'manual' })
+    const res = await fetch(url, { signal: controller.signal, redirect: 'manual' })
+    await res.body?.cancel().catch(() => {})
     return true
   }
   catch {
@@ -658,6 +712,48 @@ async function defaultReadinessProbe(port: number): Promise<boolean> {
   finally {
     clearTimeout(timer)
   }
+}
+
+async function defaultReadinessProbe(port: number): Promise<boolean> {
+  if (await probeHttpOrigin(`http://127.0.0.1:${port}/`))
+    return true
+  // Support dev servers (e.g. Vite) that bind IPv6 loopback `[::1]` only.
+  return probeHttpOrigin(`http://[::1]:${port}/`)
+}
+
+/** Look up a POSIX user's home directory from `/etc/passwd` (best-effort). */
+function resolveUserHome(username: string): string | null {
+  if (process.platform === 'win32' || !username)
+    return null
+  try {
+    const passwd = readFileSync('/etc/passwd', 'utf8')
+    const prefix = `${username}:`
+    for (const line of passwd.split('\n')) {
+      if (!line.startsWith(prefix))
+        continue
+      const parts = line.split(':')
+      if (parts.length >= 6 && parts[5])
+        return parts[5]
+    }
+  }
+  catch { /* ignore */ }
+  const candidate = process.platform === 'darwin' ? `/Users/${username}` : `/home/${username}`
+  try {
+    if (statSync(candidate).isDirectory())
+      return candidate
+  }
+  catch { /* ignore */ }
+  return null
+}
+
+/** Rotate a site log file when it grows past `MAX_SITE_LOG_BYTES`. */
+function rotateLogIfOversized(logPath: string): void {
+  try {
+    const st = statSync(logPath)
+    if (st.size >= MAX_SITE_LOG_BYTES)
+      renameSync(logPath, `${logPath}.1`)
+  }
+  catch { /* file does not exist or cannot be rotated */ }
 }
 
 /**
@@ -689,6 +785,7 @@ function makeDefaultLauncher(verbose: boolean): SiteLauncher {
       throw new Error('refusing to spawn on-demand site as root without SUDO_UID/SUDO_GID (set RPX_ALLOW_ROOT_SITES=1 to override)')
     }
 
+    rotateLogIfOversized(logPath)
     const fd = openSync(logPath, 'a', 0o640)
     if (drop) {
       try {
@@ -697,10 +794,14 @@ function makeDefaultLauncher(verbose: boolean): SiteLauncher {
       catch { /* best-effort ownership drop on log file */ }
     }
     try {
-      const child = spawn('sh', ['-c', command], {
+      const isWin = process.platform === 'win32'
+      const shellBin = isWin ? (process.env.COMSPEC || 'cmd.exe') : 'sh'
+      const shellArgs = isWin ? ['/d', '/s', '/c', command] : ['-c', command]
+      const child = spawn(shellBin, shellArgs, {
         cwd,
         env,
-        detached: true,
+        detached: !isWin,
+        windowsHide: true,
         stdio: ['ignore', fd, fd],
         ...(drop ? { uid: drop.uid, gid: drop.gid } : {}),
       })
@@ -716,11 +817,23 @@ function makeDefaultLauncher(verbose: boolean): SiteLauncher {
         }
         catch { /* already closed */ }
       })
-      debugLog('sites', `spawned pid ${pid}: sh -c ${command} (cwd ${cwd})`, verbose)
+      debugLog('sites', `spawned pid ${pid}: ${shellBin} ${shellArgs.join(' ')} (cwd ${cwd})`, verbose)
       return {
         pid,
         exited,
         stop: (signal = 'SIGTERM') => {
+          if (isWin) {
+            try {
+              spawn('taskkill', ['/T', '/F', '/PID', String(pid)], { stdio: 'ignore', windowsHide: true })
+            }
+            catch {
+              try {
+                child.kill(signal)
+              }
+              catch { /* already gone */ }
+            }
+            return
+          }
           // Negative pid → signal the whole process group (dev servers fork
           // children: frontend/api/docs). Fall back to the leader if that fails.
           try {
