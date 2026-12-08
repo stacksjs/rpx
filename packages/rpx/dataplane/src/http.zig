@@ -51,11 +51,66 @@ fn isToken(s: []const u8) bool {
     return true;
 }
 
-fn isValidTarget(s: []const u8) bool {
+fn isValidTarget(method: []const u8, s: []const u8) bool {
     if (s.len == 0) return false;
+    // Reverse proxy: reject CONNECT tunnels completely.
+    if (std.ascii.eqlIgnoreCase(method, "CONNECT")) return false;
     for (s) |b| {
         // Visible ASCII only (RFC 9110/9112): rejects spaces, CTLs, NUL, bare CR/LF.
         if (b < 0x21 or b > 0x7E) return false;
+    }
+    // RFC 9112 §3.2: reverse proxy accepts origin-form ("/...") or
+    // asterisk-form ("*") strictly for OPTIONS. Rejects absolute-form
+    // ("http://...") and authority-form ("host:port") that cause Host/target desync.
+    if (std.mem.eql(u8, s, "*")) {
+        return std.ascii.eqlIgnoreCase(method, "OPTIONS");
+    }
+    return s[0] == '/';
+}
+
+/// Strictly validate an RFC 9110 §7.2 Host header value:
+/// `uri-host [ ":" port ]` — rejects empty values, whitespace, userinfo (`@`),
+/// path/query/fragment delimiters (`/`, `\`, `?`, `#`), commas, and invalid ports.
+pub fn isValidHostHeader(value: []const u8) bool {
+    if (value.len == 0) return false;
+    var host_part: []const u8 = value;
+    var port_part: ?[]const u8 = null;
+
+    if (value[0] == '[') {
+        const close_bracket = std.mem.indexOfScalar(u8, value, ']') orelse return false;
+        const inner = value[1..close_bracket];
+        if (inner.len == 0) return false;
+        for (inner) |b| {
+            const ok = std.ascii.isHex(b) or b == ':' or b == '.';
+            if (!ok) return false;
+        }
+        if (close_bracket + 1 < value.len) {
+            if (value[close_bracket + 1] != ':') return false;
+            port_part = value[close_bracket + 2 ..];
+        }
+        host_part = inner;
+    } else {
+        if (std.mem.indexOfScalar(u8, value, ':')) |colon| {
+            // Multiple colons outside [...] is invalid.
+            if (std.mem.indexOfScalarPos(u8, value, colon + 1, ':') != null) return false;
+            host_part = value[0..colon];
+            port_part = value[colon + 1 ..];
+        }
+        if (host_part.len == 0) return false;
+        for (host_part) |b| {
+            const ok = std.ascii.isAlphanumeric(b) or b == '.' or b == '-' or b == '_';
+            if (!ok) return false;
+        }
+    }
+
+    if (port_part) |p| {
+        if (p.len == 0 or p.len > 5) return false;
+        if (p.len > 1 and p[0] == '0') return false;
+        for (p) |b| {
+            if (b < '0' or b > '9') return false;
+        }
+        const port_num = std.fmt.parseInt(u16, p, 10) catch return false;
+        if (port_num == 0) return false;
     }
     return true;
 }
@@ -95,7 +150,7 @@ pub fn parse(input: []const u8, storage: []Header) Error!?RequestHead {
     const version = tokens.next() orelse return error.Malformed;
     if (tokens.next() != null) return error.Malformed; // spurious extra token
     if (!isToken(method)) return error.Malformed;
-    if (!isValidTarget(target)) return error.Malformed;
+    if (!isValidTarget(method, target)) return error.Malformed;
     if (!isValidVersion(version)) return error.Malformed;
 
     var count: usize = 0;
@@ -349,6 +404,24 @@ test "strict RFC 9110/9112 smuggling defenses reject bare CR/LF, obs-fold, white
     try std.testing.expectError(error.Malformed, parseResponse("HTTP/2.0 200 OK\r\n\r\n", &storage));
     try std.testing.expectError(error.Malformed, parseResponse("HTTP/1.1 200 OK\r\nX-A: 1\nX-B: 2\r\n\r\n", &storage));
     try std.testing.expectError(error.Malformed, parseResponse("HTTP/1.1 200 OK\r\nBad Name: 1\r\n\r\n", &storage));
+    // CONNECT, absolute-form, and non-OPTIONS asterisk-form are rejected; OPTIONS * is allowed.
+    try std.testing.expectError(error.Malformed, parse("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n", &storage));
+    try std.testing.expectError(error.Malformed, parse("GET http://evil.com/path HTTP/1.1\r\nHost: good.com\r\n\r\n", &storage));
+    try std.testing.expectError(error.Malformed, parse("GET * HTTP/1.1\r\nHost: a\r\n\r\n", &storage));
+    const opt_star = (try parse("OPTIONS * HTTP/1.1\r\nHost: example.com\r\n\r\n", &storage)).?;
+    try std.testing.expectEqualStrings("*", opt_star.target);
+
+    // Host header validation
+    try std.testing.expect(isValidHostHeader("example.com"));
+    try std.testing.expect(isValidHostHeader("example.com:8443"));
+    try std.testing.expect(isValidHostHeader("[::1]:443"));
+    try std.testing.expect(!isValidHostHeader(""));
+    try std.testing.expect(!isValidHostHeader("user@example.com"));
+    try std.testing.expect(!isValidHostHeader("example.com/path"));
+    try std.testing.expect(!isValidHostHeader("a.com, b.com"));
+    try std.testing.expect(!isValidHostHeader("example.com:0"));
+    try std.testing.expect(!isValidHostHeader("example.com:080"));
+    try std.testing.expect(!isValidHostHeader("example.com:99999"));
 }
 
 fn withinBuffer(slice: []const u8, buffer: []const u8) bool {

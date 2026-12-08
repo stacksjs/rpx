@@ -4,15 +4,19 @@
 
 const std = @import("std");
 const http = @import("http");
+const body_spool = @import("body_spool");
 
 pub const Decision = struct {
     blocked: bool = false,
     status: u16 = 403,
+    drop: bool = false,
 };
 
 pub fn init(_: std.Io, _: []const u8, _: []const u8, _: []const u8, _: u64, _: []const u8, _: u16) bool {
     return false;
 }
+
+pub fn deinit() void {}
 
 /// Mirror of `waf_engine.Inspector` with inert methods.
 pub const Inspector = struct {
@@ -26,7 +30,7 @@ pub const Inspector = struct {
         return .{};
     }
 
-    pub fn inspectSpooledRequest(_: *Inspector, _: std.Io, _: http.RequestHead, _: []const u8) Decision {
+    pub fn inspectSpooledRequest(_: *Inspector, _: std.Io, _: http.RequestHead, _: *const body_spool.SpooledBody) Decision {
         return .{};
     }
 

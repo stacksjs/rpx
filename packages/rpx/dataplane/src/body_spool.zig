@@ -10,11 +10,17 @@
 //! temporary files are always unlinked on `deinit`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const http = @import("http");
 
 pub const default_in_memory_cap: usize = 128 * 1024;
 pub const default_max_body_bytes: u64 = 64 * 1024 * 1024;
 pub const chunk_io_buf_size: usize = 64 * 1024;
+const fallback_stack_io_buf_size: usize = 8 * 1024;
+
+pub fn defaultSpoolDir() []const u8 {
+    return if (builtin.os.tag == .windows) "." else "/tmp";
+}
 
 /// Standard EICAR antivirus test string (68 bytes).
 pub const eicar_signature = "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
@@ -29,7 +35,10 @@ pub const OverLimitPolicy = enum {
 pub const Config = struct {
     in_memory_cap: usize = default_in_memory_cap,
     max_body_bytes: u64 = default_max_body_bytes,
-    spool_dir: []const u8 = "/tmp",
+    spool_dir: []const u8 = defaultSpoolDir(),
+    /// Optional pre-opened directory handle for `spool_dir` to avoid repeated
+    /// path resolution and parent-directory symlink races on every spool file.
+    spool_dir_handle: ?std.Io.Dir = null,
     over_limit_policy: OverLimitPolicy = .reject,
 };
 
@@ -76,7 +85,7 @@ pub const Framing = union(enum) {
 };
 
 pub const max_trailer_bytes: usize = 16 * 1024;
-const spool_write_buf_size: usize = 16 * 1024;
+const spool_write_buf_size: usize = 4 * 1024;
 
 pub const Carryover = struct {
     buf: []u8,
@@ -93,6 +102,9 @@ pub const Carryover = struct {
 
 fn parseStrictDecimalU64(raw: []const u8) ?u64 {
     if (raw.len == 0) return null;
+    // Reject leading zeros on multi-digit Content-Length ("010") to prevent
+    // octal vs decimal desynchronization across proxies/origins.
+    if (raw.len > 1 and raw[0] == '0') return null;
     for (raw) |c| {
         if (c < '0' or c > '9') return null;
     }
@@ -101,8 +113,9 @@ fn parseStrictDecimalU64(raw: []const u8) ?u64 {
 
 /// Classify an HTTP/1.1 request's body framing per RFC 9112.
 /// Rejects ambiguous Transfer-Encoding + Content-Length combinations (smuggling),
-/// duplicate Transfer-Encoding headers, unknown transfer codings, non-digit
-/// Content-Length values, and HTTP/1.1 requests without a single Host header.
+/// duplicate Transfer-Encoding or Content-Length headers, leading-zero Content-Length,
+/// HTTP/1.0 + Transfer-Encoding, unknown transfer codings, invalid Host values,
+/// and HTTP/1.1 requests without a single valid Host header.
 pub fn classifyFraming(head: http.RequestHead, trailing_len: usize) Framing {
     _ = trailing_len;
 
@@ -114,6 +127,8 @@ pub fn classifyFraming(head: http.RequestHead, trailing_len: usize) Framing {
     for (head.headers) |h| {
         if (std.ascii.eqlIgnoreCase(h.name, "host")) {
             host_count += 1;
+            if (host_count > 1) return .invalid;
+            if (!http.isValidHostHeader(h.value)) return .invalid;
         } else if (std.ascii.eqlIgnoreCase(h.name, "transfer-encoding")) {
             te_count += 1;
             // Reject duplicate Transfer-Encoding headers (TE.TE smuggling).
@@ -122,17 +137,18 @@ pub fn classifyFraming(head: http.RequestHead, trailing_len: usize) Framing {
             if (!std.ascii.eqlIgnoreCase(trimmed, "chunked")) return .invalid;
         } else if (std.ascii.eqlIgnoreCase(h.name, "content-length")) {
             cl_count += 1;
+            // Reject ALL duplicate Content-Length headers (CL.CL desync).
+            if (cl_count > 1) return .invalid;
             const parsed = parseStrictDecimalU64(std.mem.trim(u8, h.value, " \t")) orelse return .invalid;
-            if (first_cl) |prev| {
-                if (prev != parsed) return .invalid;
-            } else {
-                first_cl = parsed;
-            }
+            first_cl = parsed;
         }
     }
 
-    // RFC 9112 §3.2: HTTP/1.1 requests MUST include exactly one Host header.
-    if (std.mem.eql(u8, head.version, "HTTP/1.1") and host_count != 1) return .invalid;
+    const is_http11 = std.mem.eql(u8, head.version, "HTTP/1.1");
+    // RFC 9112 §3.2: HTTP/1.1 requests MUST include exactly one valid Host header.
+    if (is_http11 and host_count != 1) return .invalid;
+    // RFC 9112 §6.1: Transfer-Encoding is not defined for HTTP/1.0.
+    if (te_count > 0 and !is_http11) return .invalid;
 
     // RFC 9112 §6.3: Transfer-Encoding + Content-Length is request smuggling.
     if (te_count > 0 and cl_count > 0) return .invalid;
@@ -191,6 +207,7 @@ pub const BodyStorage = union(enum) {
 
 pub const SpooledBody = struct {
     io: std.Io,
+    spool_dir: ?std.Io.Dir = null,
     storage: BodyStorage,
     was_chunked: bool = false,
 
@@ -205,47 +222,77 @@ pub const SpooledBody = struct {
         return self.storage == .spooled;
     }
 
+    fn baseDir(self: *const SpooledBody) std.Io.Dir {
+        return self.spool_dir orelse std.Io.Dir.cwd();
+    }
+
+    pub fn openDecodedFile(self: *const SpooledBody, io: std.Io) !std.Io.File {
+        const s = switch (self.storage) {
+            .spooled => |*info| info,
+            .in_memory => return error.NotSpooled,
+        };
+        const file = try openRegularNoFollow(io, self.baseDir(), s.decodedPath());
+        return file;
+    }
+
     pub fn deinit(self: *SpooledBody) void {
+        const dir = self.baseDir();
         switch (self.storage) {
             .in_memory => {},
             .spooled => |*s| {
                 if (s.decoded_path_len > 0) {
-                    std.Io.Dir.cwd().deleteFile(self.io, s.decodedPath()) catch {};
+                    dir.deleteFile(self.io, s.decodedPath()) catch {};
                     s.decoded_path_len = 0;
                 }
                 if (s.wire_is_separate and s.wire_path_len > 0) {
-                    std.Io.Dir.cwd().deleteFile(self.io, s.wirePath()) catch {};
+                    dir.deleteFile(self.io, s.wirePath()) catch {};
                     s.wire_path_len = 0;
                 }
             },
         }
     }
 
-    /// Stream the exact original wire body bytes into `out_writer` in 64 KiB
-    /// chunks so clean uploads are forwarded byte-identical with flat memory.
+    /// Stream the exact original wire body bytes into `out_writer` using a
+    /// caller-provided scratch buffer (or a small 8 KiB stack buffer) so clean
+    /// uploads are forwarded byte-identical with flat memory and tiny stacks.
     pub fn writeWireTo(self: *const SpooledBody, out_writer: anytype) !void {
+        var stack_buf: [fallback_stack_io_buf_size]u8 = undefined;
+        return self.writeWireToWithBuf(out_writer, &stack_buf);
+    }
+
+    pub fn writeWireToWithBuf(self: *const SpooledBody, out_writer: anytype, scratch: []u8) !void {
         switch (self.storage) {
             .in_memory => |m| {
                 if (m.wire.len > 0) try out_writer.writeAll(m.wire);
             },
             .spooled => |*s| {
-                const file = try std.Io.Dir.cwd().openFile(self.io, s.wirePath(), .{});
+                const file = try openRegularNoFollow(self.io, self.baseDir(), s.wirePath());
                 defer file.close(self.io);
-                var buf: [chunk_io_buf_size]u8 = undefined;
                 var reader = file.reader(self.io, &.{});
                 while (true) {
-                    var vec: [1][]u8 = .{&buf};
+                    var vec: [1][]u8 = .{scratch};
                     const n = reader.interface.readVec(&vec) catch |err| switch (err) {
                         error.EndOfStream => break,
                         else => return err,
                     };
                     if (n == 0) break;
-                    try out_writer.writeAll(buf[0..n]);
+                    try out_writer.writeAll(scratch[0..n]);
                 }
             },
         }
     }
 };
+
+fn openRegularNoFollow(io: std.Io, dir: std.Io.Dir, sub_path: []const u8) !std.Io.File {
+    const file = if (@hasField(std.Io.Dir.OpenFileOptions, "follow_symlinks"))
+        try dir.openFile(io, sub_path, .{ .follow_symlinks = false })
+    else
+        try dir.openFile(io, sub_path, .{});
+    errdefer file.close(io);
+    const st = try file.stat(io);
+    if (st.kind != .file) return error.NotRegularFile;
+    return file;
+}
 
 pub const ReadOutcome = union(enum) {
     /// Body was completely buffered (in-memory or spooled to disk) and is ready
@@ -270,7 +317,7 @@ fn spoolPermissions() std.Io.File.Permissions {
     return .default_file;
 }
 
-fn createSpoolFile(io: std.Io, spool_dir: []const u8, tag: []const u8, path_buf: *[256]u8) !struct { file: std.Io.File, path_len: usize } {
+fn createSpoolFile(io: std.Io, cfg: Config, tag: []const u8, path_buf: *[256]u8) !struct { file: std.Io.File, path_len: usize } {
     var rand_bytes: [16]u8 = undefined;
     io.random(&rand_bytes);
     const hex_chars = "0123456789abcdef";
@@ -280,11 +327,16 @@ fn createSpoolFile(io: std.Io, spool_dir: []const u8, tag: []const u8, path_buf:
         hex_buf[idx * 2 + 1] = hex_chars[b & 0x0f];
     }
     const seq = spool_seq.fetchAdd(1, .monotonic);
-    const path = std.fmt.bufPrint(path_buf, "{s}/rpx-spool-{s}-{s}-{d}.tmp", .{ spool_dir, tag, hex_buf[0..], seq }) catch
-        return error.NameTooLong;
+    const dir = cfg.spool_dir_handle orelse std.Io.Dir.cwd();
+    const path = if (cfg.spool_dir_handle != null)
+        std.fmt.bufPrint(path_buf, "rpx-spool-{s}-{s}-{d}.tmp", .{ tag, hex_buf[0..], seq }) catch
+            return error.NameTooLong
+    else
+        std.fmt.bufPrint(path_buf, "{s}/rpx-spool-{s}-{s}-{d}.tmp", .{ cfg.spool_dir, tag, hex_buf[0..], seq }) catch
+            return error.NameTooLong;
     // O_CREAT | O_EXCL with 0600 prevents symlink attacks, collisions, and
     // cross-user leakage in shared temp directories like /tmp.
-    const file = try std.Io.Dir.cwd().createFile(io, path, .{
+    const file = try dir.createFile(io, path, .{
         .exclusive = true,
         .truncate = false,
         .read = true,
@@ -377,9 +429,11 @@ pub fn readRequestBodyWithCarryover(
                 } };
             }
 
-            // Spill to temporary file in fixed 64 KiB chunks.
+            // Spill to temporary file using caller's in_mem_buf (or small 8 KiB
+            // stack fallback) so worker stack frames stay tiny on musl/Alpine.
+            const base_dir = cfg.spool_dir_handle orelse std.Io.Dir.cwd();
             var spooled_info: SpooledInfo = .{};
-            const created = createSpoolFile(io, cfg.spool_dir, "body", &spooled_info.decoded_path_buf) catch return .io_error;
+            const created = createSpoolFile(io, cfg, "body", &spooled_info.decoded_path_buf) catch return .io_error;
             spooled_info.decoded_path_len = created.path_len;
             var file = created.file;
             var file_write_buf: [spool_write_buf_size]u8 = undefined;
@@ -392,14 +446,14 @@ pub fn readRequestBodyWithCarryover(
                     if (carryover) |co| {
                         if (!co.append(trailing[take..])) {
                             file.close(io);
-                            std.Io.Dir.cwd().deleteFile(io, spooled_info.decodedPath()) catch {};
+                            base_dir.deleteFile(io, spooled_info.decodedPath()) catch {};
                             return .bad_request;
                         }
                     }
                 }
                 writeChunk(&file_writer, trailing[0..take]) catch {
                     file.close(io);
-                    std.Io.Dir.cwd().deleteFile(io, spooled_info.decodedPath()) catch {};
+                    base_dir.deleteFile(io, spooled_info.decodedPath()) catch {};
                     return .io_error;
                 };
                 remaining -= take;
@@ -407,19 +461,23 @@ pub fn readRequestBodyWithCarryover(
                 spooled_info.wire_len += take;
             }
 
-            var io_buf: [chunk_io_buf_size]u8 = undefined;
+            var stack_io_buf: [fallback_stack_io_buf_size]u8 = undefined;
+            const io_buf: []u8 = if (in_mem_buf.len >= fallback_stack_io_buf_size)
+                in_mem_buf[0..@min(in_mem_buf.len, chunk_io_buf_size)]
+            else
+                &stack_io_buf;
             while (remaining > 0) {
                 const want: usize = @intCast(@min(@as(u64, io_buf.len), remaining));
                 const n = source.read(io_buf[0..want]);
                 if (n == 0) {
                     // Reject truncated body rather than forwarding mismatched Content-Length.
                     file.close(io);
-                    std.Io.Dir.cwd().deleteFile(io, spooled_info.decodedPath()) catch {};
+                    base_dir.deleteFile(io, spooled_info.decodedPath()) catch {};
                     return .bad_request;
                 }
                 writeChunk(&file_writer, io_buf[0..n]) catch {
                     file.close(io);
-                    std.Io.Dir.cwd().deleteFile(io, spooled_info.decodedPath()) catch {};
+                    base_dir.deleteFile(io, spooled_info.decodedPath()) catch {};
                     return .io_error;
                 };
                 remaining -= n;
@@ -428,7 +486,7 @@ pub fn readRequestBodyWithCarryover(
             }
             file_writer.interface.flush() catch {
                 file.close(io);
-                std.Io.Dir.cwd().deleteFile(io, spooled_info.decodedPath()) catch {};
+                base_dir.deleteFile(io, spooled_info.decodedPath()) catch {};
                 return .io_error;
             };
             file.close(io);
@@ -437,6 +495,7 @@ pub fn readRequestBodyWithCarryover(
             _ = metrics.spooled_bytes.fetchAdd(spooled_info.decoded_len, .monotonic);
             return .{ .ready = .{
                 .io = io,
+                .spool_dir = cfg.spool_dir_handle,
                 .storage = .{ .spooled = spooled_info },
                 .was_chunked = false,
             } };
@@ -455,11 +514,37 @@ fn isValidChunkHex(s: []const u8) bool {
     return true;
 }
 
+/// Validate RFC 9112 §7.1.1 chunk-ext (`; ...`) has no CTLs/NUL/CR/LF.
+pub fn isValidChunkExt(ext: []const u8) bool {
+    for (ext) |b| {
+        if (b == 0x7F or (b < 0x20 and b != '\t')) return false;
+    }
+    return true;
+}
+
+/// Validate an RFC 9112 §7.1.2 chunk trailer header line (`1*tchar ":" field-value`).
+pub fn isValidTrailerLine(line: []const u8) bool {
+    const colon = std.mem.indexOfScalar(u8, line, ':') orelse return false;
+    if (colon == 0) return false;
+    for (line[0..colon]) |b| {
+        const ok = switch (b) {
+            '0'...'9', 'A'...'Z', 'a'...'z' => true,
+            '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => true,
+            else => false,
+        };
+        if (!ok) return false;
+    }
+    for (line[colon + 1 ..]) |b| {
+        if (b == 0x7F or (b < 0x20 and b != '\t')) return false;
+    }
+    return true;
+}
+
 /// Incrementally decode RFC 9112 chunked transfer encoding. Small bodies within
 /// `in_memory_cap` stay in `in_mem_buf` (zero filesystem I/O and full WAF
 /// Phase-2 body processor coverage); larger bodies spill seamlessly to temp
 /// files while recording exact consumed wire bytes (never trailing pipelined
-/// bytes) with bounded O(64 KiB) working memory.
+/// bytes) with bounded small stack usage (<= 16 KiB).
 fn readChunkedBody(
     io: std.Io,
     source: ByteSource,
@@ -469,6 +554,7 @@ fn readChunkedBody(
     metrics: *Metrics,
     carryover: ?*Carryover,
 ) ReadOutcome {
+    const base_dir = cfg.spool_dir_handle orelse std.Io.Dir.cwd();
     const mem_dec_cap = @min(cfg.in_memory_cap, in_mem_buf.len / 2);
     const mem_dec = in_mem_buf[0..mem_dec_cap];
     const mem_wire = in_mem_buf[mem_dec_cap..];
@@ -485,7 +571,7 @@ fn readChunkedBody(
     var wire_writer: std.Io.File.Writer = undefined;
 
     const cleanupSpool = struct {
-        fn remove(i: std.Io, df: *?std.Io.File, wf: *?std.Io.File, info: *SpooledInfo) void {
+        fn remove(i: std.Io, dir: std.Io.Dir, df: *?std.Io.File, wf: *?std.Io.File, info: *SpooledInfo) void {
             if (df.*) |f| {
                 f.close(i);
                 df.* = null;
@@ -495,11 +581,11 @@ fn readChunkedBody(
                 wf.* = null;
             }
             if (info.decoded_path_len > 0) {
-                std.Io.Dir.cwd().deleteFile(i, info.decodedPath()) catch {};
+                dir.deleteFile(i, info.decodedPath()) catch {};
                 info.decoded_path_len = 0;
             }
             if (info.wire_path_len > 0) {
-                std.Io.Dir.cwd().deleteFile(i, info.wirePath()) catch {};
+                dir.deleteFile(i, info.wirePath()) catch {};
                 info.wire_path_len = 0;
             }
         }
@@ -509,6 +595,7 @@ fn readChunkedBody(
         fn run(
             i: std.Io,
             s_cfg: Config,
+            dir: std.Io.Dir,
             is_spilled: *bool,
             info: *SpooledInfo,
             df: *?std.Io.File,
@@ -521,11 +608,11 @@ fn readChunkedBody(
             cur_wire: []const u8,
         ) bool {
             if (is_spilled.*) return true;
-            const dec_created = createSpoolFile(i, s_cfg.spool_dir, "cdec", &info.decoded_path_buf) catch return false;
+            const dec_created = createSpoolFile(i, s_cfg, "cdec", &info.decoded_path_buf) catch return false;
             info.decoded_path_len = dec_created.path_len;
-            const wire_created = createSpoolFile(i, s_cfg.spool_dir, "cwire", &info.wire_path_buf) catch {
+            const wire_created = createSpoolFile(i, s_cfg, "cwire", &info.wire_path_buf) catch {
                 dec_created.file.close(i);
-                std.Io.Dir.cwd().deleteFile(i, info.decodedPath()) catch {};
+                dir.deleteFile(i, info.decodedPath()) catch {};
                 info.decoded_path_len = 0;
                 return false;
             };
@@ -535,11 +622,11 @@ fn readChunkedBody(
             dw.* = dec_created.file.writer(i, d_buf);
             ww.* = wire_created.file.writer(i, w_buf);
             writeChunk(dw, cur_dec) catch {
-                cleanupSpool(i, df, wf, info);
+                cleanupSpool(i, dir, df, wf, info);
                 return false;
             };
             writeChunk(ww, cur_wire) catch {
-                cleanupSpool(i, df, wf, info);
+                cleanupSpool(i, dir, df, wf, info);
                 return false;
             };
             is_spilled.* = true;
@@ -549,7 +636,9 @@ fn readChunkedBody(
 
     const wire_cap: u64 = (cfg.max_body_bytes +| (cfg.max_body_bytes / 16)) +| 65536;
 
-    var buf: [chunk_io_buf_size]u8 = undefined;
+    // 8 KiB stack read buffer keeps total stack frame <= ~18 KiB (safe on 128 KiB musl stacks)
+    // and never overflows a 16 KiB carryover buffer on pipelined chunked requests.
+    var buf: [fallback_stack_io_buf_size]u8 = undefined;
     var buf_start: usize = 0;
     var buf_end: usize = 0;
     var init_off: usize = 0;
@@ -561,6 +650,7 @@ fn readChunkedBody(
     var line_len: usize = 0;
     var crlf_seen_cr: bool = false;
     var trailer_cr: bool = false;
+    var trailer_line_buf: [2048]u8 = undefined;
     var trailer_line_len: usize = 0;
     var trailer_total_len: usize = 0;
 
@@ -569,6 +659,7 @@ fn readChunkedBody(
         fn handle(
             i: std.Io,
             s_cfg: Config,
+            dir: std.Io.Dir,
             s_metrics: *Metrics,
             is_spilled: *bool,
             info: *SpooledInfo,
@@ -585,7 +676,7 @@ fn readChunkedBody(
             rem_init: []const u8,
         ) ReadOutcome {
             if (s_cfg.over_limit_policy == .reject) {
-                cleanupSpool(i, df, wf, info);
+                cleanupSpool(i, dir, df, wf, info);
                 _ = s_metrics.over_limit_refused.fetchAdd(1, .monotonic);
                 return .over_limit;
             }
@@ -597,24 +688,25 @@ fn readChunkedBody(
                 m_wire_len.* += rem_init.len;
                 return .{ .passthrough_stream = .{
                     .io = i,
+                    .spool_dir = s_cfg.spool_dir_handle,
                     .storage = .{ .in_memory = .{ .decoded = &.{}, .wire = m_wire[0..m_wire_len.*] } },
                     .was_chunked = true,
                 } };
             }
-            if (!ensureSpilled(i, s_cfg, is_spilled, info, df, wf, dw, ww, d_buf, w_buf, m_dec, m_wire[0..m_wire_len.*])) {
-                cleanupSpool(i, df, wf, info);
+            if (!ensureSpilled(i, s_cfg, dir, is_spilled, info, df, wf, dw, ww, d_buf, w_buf, m_dec, m_wire[0..m_wire_len.*])) {
+                cleanupSpool(i, dir, df, wf, info);
                 return .io_error;
             }
             writeChunk(ww, rem_buf) catch {
-                cleanupSpool(i, df, wf, info);
+                cleanupSpool(i, dir, df, wf, info);
                 return .io_error;
             };
             writeChunk(ww, rem_init) catch {
-                cleanupSpool(i, df, wf, info);
+                cleanupSpool(i, dir, df, wf, info);
                 return .io_error;
             };
             ww.interface.flush() catch {
-                cleanupSpool(i, df, wf, info);
+                cleanupSpool(i, dir, df, wf, info);
                 return .io_error;
             };
             // Decoded file is not needed for passthrough; close & delete it, keep wire file.
@@ -623,7 +715,7 @@ fn readChunkedBody(
                 df.* = null;
             }
             if (info.decoded_path_len > 0) {
-                std.Io.Dir.cwd().deleteFile(i, info.decodedPath()) catch {};
+                dir.deleteFile(i, info.decodedPath()) catch {};
                 info.decoded_path_len = 0;
             }
             if (wf.*) |f| {
@@ -633,6 +725,7 @@ fn readChunkedBody(
             info.wire_len +|= rem_buf.len +| rem_init.len;
             return .{ .passthrough_stream = .{
                 .io = i,
+                .spool_dir = s_cfg.spool_dir_handle,
                 .storage = .{ .spooled = info.* },
                 .was_chunked = true,
             } };
@@ -649,9 +742,16 @@ fn readChunkedBody(
                 init_off += take;
                 buf_end = take;
             } else {
-                const n = source.read(&buf);
+                var read_cap = buf.len;
+                if (carryover) |co| {
+                    const co_avail = co.buf.len - co.len;
+                    if (state != .chunk_data and co_avail > 0) {
+                        read_cap = @min(read_cap, co_avail);
+                    }
+                }
+                const n = source.read(buf[0..read_cap]);
                 if (n == 0) {
-                    cleanupSpool(io, &dec_file, &wire_file, &spooled_info);
+                    cleanupSpool(io, base_dir, &dec_file, &wire_file, &spooled_info);
                     return .bad_request;
                 }
                 buf_end = n;
@@ -667,23 +767,30 @@ fn readChunkedBody(
                     if (b == '\n') {
                         // RFC 9112 §7.1: chunk-size line MUST end in CRLF, no bare CR/LF.
                         if (line_len == 0 or line_buf[line_len - 1] != '\r') {
-                            cleanupSpool(io, &dec_file, &wire_file, &spooled_info);
+                            cleanupSpool(io, base_dir, &dec_file, &wire_file, &spooled_info);
                             return .bad_request;
                         }
                         const raw = line_buf[0 .. line_len - 1];
                         if (std.mem.indexOfScalar(u8, raw, '\r') != null) {
-                            cleanupSpool(io, &dec_file, &wire_file, &spooled_info);
+                            cleanupSpool(io, base_dir, &dec_file, &wire_file, &spooled_info);
                             return .bad_request;
                         }
-                        const semi = std.mem.indexOfScalar(u8, raw, ';') orelse raw.len;
-                        // BWS is only allowed after chunk-size before ';', never leading or '+'.
-                        const hex_str = std.mem.trimEnd(u8, raw[0..semi], " \t");
+                        const maybe_semi = std.mem.indexOfScalar(u8, raw, ';');
+                        // RFC 9112 §7.1.1: BWS is ONLY permitted before ';' (chunk-ext),
+                        // never trailing after a bare chunk-size without ';'.
+                        const hex_str = if (maybe_semi) |semi| blk: {
+                            if (!isValidChunkExt(raw[semi..])) {
+                                cleanupSpool(io, base_dir, &dec_file, &wire_file, &spooled_info);
+                                return .bad_request;
+                            }
+                            break :blk std.mem.trimEnd(u8, raw[0..semi], " \t");
+                        } else raw;
                         if (!isValidChunkHex(hex_str)) {
-                            cleanupSpool(io, &dec_file, &wire_file, &spooled_info);
+                            cleanupSpool(io, base_dir, &dec_file, &wire_file, &spooled_info);
                             return .bad_request;
                         }
                         const sz = std.fmt.parseInt(u64, hex_str, 16) catch {
-                            cleanupSpool(io, &dec_file, &wire_file, &spooled_info);
+                            cleanupSpool(io, base_dir, &dec_file, &wire_file, &spooled_info);
                             return .bad_request;
                         };
                         line_len = 0;
@@ -697,6 +804,7 @@ fn readChunkedBody(
                                 return finishOverLimit(
                                     io,
                                     cfg,
+                                    base_dir,
                                     metrics,
                                     &spilled,
                                     &spooled_info,
@@ -719,7 +827,7 @@ fn readChunkedBody(
                         break;
                     }
                     if (line_len >= line_buf.len) {
-                        cleanupSpool(io, &dec_file, &wire_file, &spooled_info);
+                        cleanupSpool(io, base_dir, &dec_file, &wire_file, &spooled_info);
                         return .bad_request;
                     }
                     line_buf[line_len] = b;
@@ -737,6 +845,7 @@ fn readChunkedBody(
                     if (!ensureSpilled(
                         io,
                         cfg,
+                        base_dir,
                         &spilled,
                         &spooled_info,
                         &dec_file,
@@ -748,11 +857,11 @@ fn readChunkedBody(
                         mem_dec[0..mem_dec_len],
                         mem_wire[0..mem_wire_len],
                     )) {
-                        cleanupSpool(io, &dec_file, &wire_file, &spooled_info);
+                        cleanupSpool(io, base_dir, &dec_file, &wire_file, &spooled_info);
                         return .io_error;
                     }
                     writeChunk(&dec_writer, chunk_bytes) catch {
-                        cleanupSpool(io, &dec_file, &wire_file, &spooled_info);
+                        cleanupSpool(io, base_dir, &dec_file, &wire_file, &spooled_info);
                         return .io_error;
                     };
                 }
@@ -770,13 +879,13 @@ fn readChunkedBody(
                     buf_start += 1;
                     if (!crlf_seen_cr) {
                         if (b != '\r') {
-                            cleanupSpool(io, &dec_file, &wire_file, &spooled_info);
+                            cleanupSpool(io, base_dir, &dec_file, &wire_file, &spooled_info);
                             return .bad_request;
                         }
                         crlf_seen_cr = true;
                     } else {
                         if (b != '\n') {
-                            cleanupSpool(io, &dec_file, &wire_file, &spooled_info);
+                            cleanupSpool(io, base_dir, &dec_file, &wire_file, &spooled_info);
                             return .bad_request;
                         }
                         crlf_seen_cr = false;
@@ -791,18 +900,23 @@ fn readChunkedBody(
                     buf_start += 1;
                     trailer_total_len += 1;
                     if (trailer_total_len > max_trailer_bytes) {
-                        cleanupSpool(io, &dec_file, &wire_file, &spooled_info);
+                        cleanupSpool(io, base_dir, &dec_file, &wire_file, &spooled_info);
                         return .bad_request;
                     }
                     if (trailer_cr) {
                         if (b != '\n') {
                             // Bare CR inside trailers.
-                            cleanupSpool(io, &dec_file, &wire_file, &spooled_info);
+                            cleanupSpool(io, base_dir, &dec_file, &wire_file, &spooled_info);
                             return .bad_request;
                         }
                         if (trailer_line_len == 0) {
                             state = .done;
                             break;
+                        }
+                        // Validate trailer field-line syntax (1*tchar ':' field-value).
+                        if (!isValidTrailerLine(trailer_line_buf[0..trailer_line_len])) {
+                            cleanupSpool(io, base_dir, &dec_file, &wire_file, &spooled_info);
+                            return .bad_request;
                         }
                         trailer_line_len = 0;
                         trailer_cr = false;
@@ -814,9 +928,14 @@ fn readChunkedBody(
                     }
                     if (b == '\n' or b == 0x7F or (b < 0x20 and b != '\t')) {
                         // Bare LF or CTL/NUL in trailer section.
-                        cleanupSpool(io, &dec_file, &wire_file, &spooled_info);
+                        cleanupSpool(io, base_dir, &dec_file, &wire_file, &spooled_info);
                         return .bad_request;
                     }
+                    if (trailer_line_len >= trailer_line_buf.len) {
+                        cleanupSpool(io, base_dir, &dec_file, &wire_file, &spooled_info);
+                        return .bad_request;
+                    }
+                    trailer_line_buf[trailer_line_len] = b;
                     trailer_line_len += 1;
                 }
             },
@@ -831,6 +950,7 @@ fn readChunkedBody(
                 return finishOverLimit(
                     io,
                     cfg,
+                    base_dir,
                     metrics,
                     &spilled,
                     &spooled_info,
@@ -854,6 +974,7 @@ fn readChunkedBody(
                 if (!ensureSpilled(
                     io,
                     cfg,
+                    base_dir,
                     &spilled,
                     &spooled_info,
                     &dec_file,
@@ -865,11 +986,11 @@ fn readChunkedBody(
                     mem_dec[0..mem_dec_len],
                     mem_wire[0..mem_wire_len],
                 )) {
-                    cleanupSpool(io, &dec_file, &wire_file, &spooled_info);
+                    cleanupSpool(io, base_dir, &dec_file, &wire_file, &spooled_info);
                     return .io_error;
                 }
                 writeChunk(&wire_writer, step_wire) catch {
-                    cleanupSpool(io, &dec_file, &wire_file, &spooled_info);
+                    cleanupSpool(io, base_dir, &dec_file, &wire_file, &spooled_info);
                     return .io_error;
                 };
             }
@@ -880,7 +1001,7 @@ fn readChunkedBody(
     // Preserve any unconsumed pipelined bytes into carryover.
     if (carryover) |co| {
         if (!co.append(buf[buf_start..buf_end]) or !co.append(initial[init_off..])) {
-            cleanupSpool(io, &dec_file, &wire_file, &spooled_info);
+            cleanupSpool(io, base_dir, &dec_file, &wire_file, &spooled_info);
             return .bad_request;
         }
     }
@@ -890,6 +1011,7 @@ fn readChunkedBody(
     if (!spilled) {
         return .{ .ready = .{
             .io = io,
+            .spool_dir = cfg.spool_dir_handle,
             .storage = .{ .in_memory = .{
                 .decoded = mem_dec[0..mem_dec_len],
                 .wire = mem_wire[0..mem_wire_len],
@@ -899,11 +1021,11 @@ fn readChunkedBody(
     }
 
     dec_writer.interface.flush() catch {
-        cleanupSpool(io, &dec_file, &wire_file, &spooled_info);
+        cleanupSpool(io, base_dir, &dec_file, &wire_file, &spooled_info);
         return .io_error;
     };
     wire_writer.interface.flush() catch {
-        cleanupSpool(io, &dec_file, &wire_file, &spooled_info);
+        cleanupSpool(io, base_dir, &dec_file, &wire_file, &spooled_info);
         return .io_error;
     };
     if (dec_file) |f| f.close(io);
@@ -912,29 +1034,32 @@ fn readChunkedBody(
     _ = metrics.spooled_bytes.fetchAdd(spooled_info.decoded_len, .monotonic);
     return .{ .ready = .{
         .io = io,
+        .spool_dir = cfg.spool_dir_handle,
         .storage = .{ .spooled = spooled_info },
         .was_chunked = true,
     } };
 }
 
 /// Stream-scan a regular file on disk for malware signatures (EICAR standard
-/// test string) using a fixed 64 KiB sliding-overlap buffer, bounded by
-/// `max_bytes` so special files (/dev/zero, FIFOs) can never cause an infinite
-/// loop or OOM.
+/// test string) using a bounded sliding-overlap buffer, bounded by `max_bytes`
+/// so special files (/dev/zero, FIFOs) can never cause an infinite loop or OOM.
 pub fn scanFileForEicarBounded(io: std.Io, path: []const u8, max_bytes: u64) !bool {
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    var stack_buf: [fallback_stack_io_buf_size + eicar_signature.len]u8 = undefined;
+    return scanFileInDirForEicarBounded(io, std.Io.Dir.cwd(), path, max_bytes, &stack_buf);
+}
+
+pub fn scanFileInDirForEicarBounded(io: std.Io, dir: std.Io.Dir, path: []const u8, max_bytes: u64, buf: []u8) !bool {
+    const file = try openRegularNoFollow(io, dir, path);
     defer file.close(io);
 
-    const st = try file.stat(io);
-    if (st.kind != .file) return error.NotRegularFile;
-
     const overlap: usize = eicar_signature.len - 1;
-    var buf: [chunk_io_buf_size + overlap]u8 = undefined;
+    std.debug.assert(buf.len > overlap);
+    const read_cap = buf.len - overlap;
     var carry: usize = 0;
     var total_read: u64 = 0;
     var reader = file.reader(io, &.{});
     while (true) {
-        var vec: [1][]u8 = .{buf[carry .. carry + chunk_io_buf_size]};
+        var vec: [1][]u8 = .{buf[carry .. carry + read_cap]};
         const n = reader.interface.readVec(&vec) catch |err| switch (err) {
             error.EndOfStream => break,
             else => return err,
@@ -962,10 +1087,21 @@ pub fn scanFileForEicar(io: std.Io, path: []const u8) !bool {
 /// Propagates filesystem errors so callers fail closed rather than silently
 /// passing unscanned uploads.
 pub fn scanBody(io: std.Io, body: *const SpooledBody, metrics: *Metrics) !bool {
+    var stack_buf: [fallback_stack_io_buf_size + eicar_signature.len]u8 = undefined;
+    return scanBodyWithBuf(io, body, metrics, &stack_buf);
+}
+
+pub fn scanBodyWithBuf(io: std.Io, body: *const SpooledBody, metrics: *Metrics, scratch: []u8) !bool {
     _ = metrics.scanned_uploads.fetchAdd(1, .monotonic);
     const infected = switch (body.storage) {
         .in_memory => |m| std.mem.indexOf(u8, m.decoded, eicar_signature) != null,
-        .spooled => |*s| try scanFileForEicarBounded(io, s.decodedPath(), @max(s.decoded_len, default_max_body_bytes)),
+        .spooled => |*s| try scanFileInDirForEicarBounded(
+            io,
+            body.baseDir(),
+            s.decodedPath(),
+            @max(s.decoded_len, default_max_body_bytes),
+            scratch,
+        ),
     };
     if (infected) {
         _ = metrics.infected_refused.fetchAdd(1, .monotonic);
@@ -1267,9 +1403,26 @@ test "chunked integer overflow, duplicate TE, signed CL, missing Host, bare LF, 
     try std.testing.expect(readRequestBody(io, bare_lf_src.asSource(), parsed_chunk, chunk_head, &in_mem, .{}, &metrics) == .bad_request);
     var signed_hex_src = SliceSource{ .data = "+5\r\nhello\r\n0\r\n\r\n" };
     try std.testing.expect(readRequestBody(io, signed_hex_src.asSource(), parsed_chunk, chunk_head, &in_mem, .{}, &metrics) == .bad_request);
+
+    // HTTP/1.0 + Transfer-Encoding rejected
+    const http10_te = "POST / HTTP/1.0\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n";
+    try std.testing.expect(readRequestBody(io, empty_src.asSource(), (try http.parse(http10_te, &storage)).?, http10_te, &in_mem, .{}, &metrics) == .bad_request);
+
+    // Duplicate Content-Length (even identical) and leading-zero Content-Length rejected
+    const dup_cl = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n";
+    try std.testing.expect(readRequestBody(io, empty_src.asSource(), (try http.parse(dup_cl, &storage)).?, dup_cl, &in_mem, .{}, &metrics) == .bad_request);
+    const zero_cl = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 010\r\n\r\n";
+    try std.testing.expect(readRequestBody(io, empty_src.asSource(), (try http.parse(zero_cl, &storage)).?, zero_cl, &in_mem, .{}, &metrics) == .bad_request);
+
+    // Trailing BWS without ';' on chunk-size and malformed trailer line rejected
+    var bws_no_semi = SliceSource{ .data = "5 \r\nhello\r\n0\r\n\r\n" };
+    try std.testing.expect(readRequestBody(io, bws_no_semi.asSource(), parsed_chunk, chunk_head, &in_mem, .{}, &metrics) == .bad_request);
+    var bad_trailer = SliceSource{ .data = "5\r\nhello\r\n0\r\nNotAHeader\r\n\r\n" };
+    try std.testing.expect(readRequestBody(io, bad_trailer.asSource(), parsed_chunk, chunk_head, &in_mem, .{}, &metrics) == .bad_request);
 }
 
 test "scanFileForEicar refuses non-regular files like /dev/zero" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
     try std.testing.expectError(error.NotRegularFile, scanFileForEicar(io, "/dev/zero"));
 }
