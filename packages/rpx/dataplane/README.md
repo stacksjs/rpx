@@ -28,8 +28,8 @@ Bun / TypeScript control plane            Zig dataplane (this)
 This reuses the exact hand-off the daemon's **cluster mode** already uses: the
 coordinator provisions certs/config to disk (`cluster-sni.json`) and the workers
 consume them. Swap the Bun workers for dataplane workers and the control plane is
-unchanged. (This code is plaintext-only and routes to a single upstream — TLS and
-host-routing are control-plane / next-phase concerns.)
+unchanged. (With `-Dtls`, the dataplane terminates TLS directly; without `-Dtls`,
+it runs plaintext-only and routes to a single upstream.)
 
 ## What this code does
 
@@ -105,12 +105,12 @@ Content-Length-framed and within the 128 KB cap, its body are buffered and run
 through the response-headers and response-body phases (e.g. CRS data-leakage
 rules), replacing the response with `403` on an enforced intervention. Larger, chunked, or close-framed bodies are now handled by `src/body_spool.zig`:
 
-- Bodies up to `128 KiB` remain in-memory in a reused stack buffer with zero heap allocation.
-- Bodies past `128 KiB` (up to `--max-body-bytes`, default `64 MiB`) spill to temporary files in `--spool-dir` (`/tmp` default) in fixed `64 KiB` chunks so dataplane memory stays flat under concurrent large uploads.
-- `Transfer-Encoding: chunked` bodies are decoded incrementally for inspection while exact wire bytes are preserved so clean uploads forward byte-identical.
-- Ambiguous `Transfer-Encoding` + `Content-Length` or close-framed request bodies are refused with `400 Bad Request`.
-- Bodies exceeding `--max-body-bytes` are refused with `413 Payload Too Large` by default (`--over-limit reject`, overridable per site with `--over-limit stream`).
-- `@inspectFile` is registered through `zig_waf_register_operator` (with a default upload-scanning ruleset in `rules/guardian-uploads.conf`), streaming spooled uploads in `64 KiB` overlap windows and tracking atomic `spooled_requests`, `spooled_bytes`, `scanned_uploads`, `infected_refused`, `over_limit_refused`, and `chunked_decoded` metrics.
+- Bodies up to `128 KiB` remain in-memory in a reused connection buffer with zero per-request heap allocation.
+- Bodies past `128 KiB` (up to `--max-body-bytes`, default `64 MiB`) spill to temporary files via a pre-opened `--spool-dir` handle (`/tmp` default on POSIX) with tiny worker stack frames (safe on 128 KiB musl stacks) so dataplane memory stays flat under concurrent large uploads.
+- `Transfer-Encoding: chunked` request and response bodies are decoded and validated per RFC 9112 (including small chunked response Phase-4 inspection up to `128 KiB`, coalesced streaming for larger responses, and exact trailing-byte boundary checks).
+- Request/response smuggling vectors (`TE`+`CL`, duplicate/leading-zero `Content-Length`, `HTTP/1.0`+`TE`, `CONNECT`, non-origin targets, invalid `Host`, unsolicited `101`, `h2c` upgrade) are refused; hop-by-hop headers are stripped per RFC 9110 §7.6.1; `Expect: 100-continue` is handled natively; and stale keep-alive upstreams retry once on idempotent requests.
+- Bodies exceeding `--max-body-bytes` are refused with `413 Payload Too Large` by default (`--over-limit reject`, overridable per site with `--over-limit stream`, which forces `Connection: close` upstream).
+- `@inspectFile` is registered through `zig_waf_register_operator` (with a default upload-scanning ruleset in `rules/guardian-uploads.conf`), while full-file upload scanning runs once per upload with bounded sliding windows and graceful `SIGTERM`/`SIGINT` cleanup flushes WAF state and unlinks active spool files.
 
 **Every** request on a keep-alive connection is inspected (each gets a fresh WAF
 transaction), so follow-up requests cannot bypass the WAF; large or chunked

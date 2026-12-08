@@ -60,11 +60,12 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the rpx dataplane");
     run_step.dependOn(&run_cmd.step);
 
-    // Tests cover the pure logic (main + http) with the no-op WAF, so no zig-waf
-    // checkout is needed for `zig build test`.
+    // Tests cover the pure logic (main + http + body_spool). When -Dwaf or -Dtls
+    // are explicitly passed to `zig build test`, compile and test against the real
+    // engines; otherwise default to the zero-dependency no-op stand-ins.
     const test_options = b.addOptions();
-    test_options.addOption(bool, "has_waf", false);
-    test_options.addOption(bool, "has_tls", false);
+    test_options.addOption(bool, "has_waf", waf_root != null);
+    test_options.addOption(bool, "has_tls", tls_root != null);
     const test_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -73,8 +74,9 @@ pub fn build(b: *std.Build) void {
     test_module.addOptions("build_options", test_options);
     test_module.addImport("http", http);
     test_module.addImport("body_spool", body_spool);
-    test_module.addImport("waf_hook", wafHookModule(b, target, optimize, http, body_spool, null, null));
-    test_module.addImport("tls_hook", tlsHookModule(b, target, optimize, null));
+    test_module.addImport("waf_hook", waf_hook);
+    test_module.addImport("tls_hook", tls_hook);
+    if (waf_root != null or tls_root != null) test_module.link_libc = true;
     const tests = b.addTest(.{ .root_module = test_module });
     const run_tests = b.addRunArtifact(tests);
 
@@ -108,6 +110,7 @@ fn wafHookModule(
             .optimize = optimize,
         });
         module.addImport("http", http);
+        module.addImport("body_spool", body_spool);
         return module;
     };
     // @cImport is not a language builtin in this Zig; translate the header into
@@ -132,10 +135,35 @@ fn wafHookModule(
     module.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ root, "zig-out", "lib", "libzig-waf.a" }) });
     if (lmdb_lib) |custom_lmdb| {
         module.addObjectFile(.{ .cwd_relative = custom_lmdb });
+    } else if (discoverLmdbArchive(b, root)) |discovered| {
+        module.addObjectFile(.{ .cwd_relative = discovered });
     } else {
         module.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ root, "pantry", "openldap.org", "liblmdb", "v0.9.35", "lib", "liblmdb.a" }) });
     }
     return module;
+}
+
+/// Auto-discover any installed version of `liblmdb.a` under
+/// `<waf_root>/pantry/openldap.org/liblmdb/*/lib/liblmdb.a` (or `<waf_root>/zig-out/lib/liblmdb.a`)
+/// so version bumps do not break `-Dwaf` builds.
+fn discoverLmdbArchive(b: *std.Build, root: []const u8) ?[]const u8 {
+    const zig_out_candidate = b.pathJoin(&.{ root, "zig-out", "lib", "liblmdb.a" });
+    if (std.Io.Dir.cwd().access(b.graph.io, zig_out_candidate, .{})) |_| {
+        return zig_out_candidate;
+    } else |_| {}
+
+    const base = b.pathJoin(&.{ root, "pantry", "openldap.org", "liblmdb" });
+    var dir = std.Io.Dir.cwd().openDir(b.graph.io, base, .{ .iterate = true }) catch return null;
+    defer dir.close(b.graph.io);
+    var it = dir.iterate();
+    while (it.next(b.graph.io) catch null) |entry| {
+        if (entry.kind != .directory) continue;
+        const candidate = b.pathJoin(&.{ base, entry.name, "lib", "liblmdb.a" });
+        if (std.Io.Dir.cwd().access(b.graph.io, candidate, .{})) |_| {
+            return candidate;
+        } else |_| {}
+    }
+    return null;
 }
 
 /// Build the `tls_hook` module: the real zig-tls termination engine when a
