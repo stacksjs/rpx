@@ -148,6 +148,29 @@ describe('buildDnsReplyForPacket', () => {
     expect(buildDnsReplyForPacket(badLabel, ['postline.test'])).toBeNull()
   })
 
+  it('returns RFC 1035 compression pointer answers, ANY A+AAAA, NOTIMP on non-QUERY opcode, and REFUSED on non-IN class', () => {
+    const aReply = buildDnsReplyForPacket(makeQuery('app.postline.test', 1), ['postline.test'])
+    expect(aReply).not.toBeNull()
+    expect(aReply!.readUInt16BE(6)).toBe(1) // 1 A record
+    // Answer name starts right after question; verify compression pointer 0xC00C
+    const qEnd = makeQuery('app.postline.test', 1).length
+    expect(aReply!.readUInt16BE(qEnd)).toBe(0xC00C)
+
+    // ANY (255) returns both A and AAAA
+    const anyReply = buildDnsReplyForPacket(makeQuery('app.postline.test', 255), ['postline.test'])
+    expect(anyReply!.readUInt16BE(6)).toBe(2)
+
+    // Non-standard opcode (IQUERY = 1 -> flags bit 11 set = 0x0800) returns NOTIMP (4)
+    const notImp = buildDnsReplyForPacket(makeQuery('app.postline.test', 1, 0x0900), ['postline.test'])
+    expect(notImp!.readUInt16BE(2) & 0x0F).toBe(4)
+
+    // Non-IN class (CH = 3) returns REFUSED (5)
+    const chQuery = makeQuery('app.postline.test', 1)
+    chQuery.writeUInt16BE(3, chQuery.length - 2)
+    const refused = buildDnsReplyForPacket(chQuery, ['postline.test'])
+    expect(refused!.readUInt16BE(2) & 0x0F).toBe(5)
+  })
+
   it('returns null instead of throwing on corrupt dns-state.json', async () => {
     const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'rpx-dns-state-'))
     try {

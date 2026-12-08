@@ -179,8 +179,37 @@ function buildEmptyResponse(queryId: number, queryFlags: number, question: DnsQu
   return Buffer.concat([header, encodeName(question.name), qtype])
 }
 
+function buildAnswerRecord(qtype: number, ip: string): Buffer {
+  // RFC 1035 §4.1.4 compression pointer (0xC00C) points to QNAME at byte 12,
+  // keeping responses well under the 512-byte classic UDP DNS limit.
+  const namePtr = Buffer.from([0xC0, 0x0C])
+  const answer = Buffer.alloc(10)
+  answer.writeUInt16BE(qtype, 0)
+  answer.writeUInt16BE(1, 2) // IN
+  // Short TTL (10s) so stopping a dev server clears promptly from OS caches.
+  answer.writeUInt32BE(10, 4)
+
+  if (qtype === 1) {
+    answer.writeUInt16BE(4, 8)
+    const ipParts = ip.split('.').map(p => Number.parseInt(p, 10))
+    return Buffer.concat([namePtr, answer, Buffer.from(ipParts)])
+  }
+  answer.writeUInt16BE(16, 8)
+  return Buffer.concat([namePtr, answer, Buffer.from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])])
+}
+
 function buildResponse(queryId: number, queryFlags: number, question: DnsQuestion, ip: string): Buffer {
-  if (question.type !== 1 && question.type !== 28) {
+  // Only IN (1) and ANY (255) classes are served; other classes (CH/HS) get REFUSED (5).
+  if (question.class !== 1 && question.class !== 255)
+    return buildEmptyResponse(queryId, queryFlags, question, 5)
+
+  const recordTypes = question.type === 255
+    ? [1, 28] // ANY -> return both A and AAAA
+    : (question.type === 1 || question.type === 28)
+        ? [question.type]
+        : []
+
+  if (recordTypes.length === 0) {
     // Domain exists but has no records of this type (e.g. HTTPS/65, TXT, MX):
     // RFC 1035/4074 require NOERROR + ANCOUNT=0 (NODATA), NOT NXDOMAIN.
     return buildEmptyResponse(queryId, queryFlags, question, 0)
@@ -191,7 +220,7 @@ function buildResponse(queryId: number, queryFlags: number, question: DnsQuestio
   header.writeUInt16BE(queryId, 0)
   header.writeUInt16BE(responseFlags(queryFlags, 0), 2)
   header.writeUInt16BE(1, 4)
-  header.writeUInt16BE(1, 6)
+  header.writeUInt16BE(recordTypes.length, 6)
   header.writeUInt16BE(0, 8)
   header.writeUInt16BE(0, 10)
   parts.push(header)
@@ -203,25 +232,8 @@ function buildResponse(queryId: number, queryFlags: number, question: DnsQuestio
   qtype.writeUInt16BE(question.class, 2)
   parts.push(qtype)
 
-  parts.push(encodedName)
-
-  const answer = Buffer.alloc(10)
-  answer.writeUInt16BE(question.type, 0)
-  answer.writeUInt16BE(1, 2)
-  // Short TTL (10s) so stopping a dev server clears promptly from OS caches.
-  answer.writeUInt32BE(10, 4)
-
-  if (question.type === 1) {
-    answer.writeUInt16BE(4, 8)
-    parts.push(answer)
-    const ipParts = ip.split('.').map(p => Number.parseInt(p, 10))
-    parts.push(Buffer.from(ipParts))
-  }
-  else {
-    answer.writeUInt16BE(16, 8)
-    parts.push(answer)
-    parts.push(Buffer.from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]))
-  }
+  for (const rt of recordTypes)
+    parts.push(buildAnswerRecord(rt, ip))
 
   return Buffer.concat(parts)
 }
@@ -236,6 +248,11 @@ export function buildDnsReplyForPacket(msg: Buffer, domains: Iterable<string>): 
     return null
 
   const { question } = parsed
+  // RFC 1035: non-QUERY opcodes (bits 11-14) return NOTIMP (RCODE 4).
+  const opcode = (header.flags >> 11) & 0x0F
+  if (opcode !== 0)
+    return buildEmptyResponse(header.id, header.flags, question, 4)
+
   const domainLower = question.name.toLowerCase()
   let shouldHandle = false
   for (const configured of domains) {
@@ -249,6 +266,8 @@ export function buildDnsReplyForPacket(msg: Buffer, domains: Iterable<string>): 
     return buildResponse(header.id, header.flags, question, '127.0.0.1')
   return buildEmptyResponse(header.id, header.flags, question, 3)
 }
+
+let dnsStartPromise: Promise<boolean> | null = null
 
 export async function startDnsServer(domains: string[], verbose?: boolean, replace = false): Promise<boolean> {
   if (process.platform !== 'darwin')
@@ -270,34 +289,55 @@ export async function startDnsServer(domains: string[], verbose?: boolean, repla
     return true
   }
 
+  if (dnsStartPromise) {
+    const ok = await dnsStartPromise
+    if (ok && dnsServer) {
+      if (replace)
+        configuredDomains = new Set(devDomains)
+      else
+        devDomains.forEach(d => configuredDomains.add(d))
+    }
+    return ok
+  }
+
   configuredDomains = new Set(devDomains)
 
-  return new Promise((resolve) => {
+  dnsStartPromise = new Promise<boolean>((resolve) => {
     const server = dgram.createSocket('udp4')
-    dnsServer = server
+    let bound = false
 
-    server.on('error', (err) => {
-      debugLog('dns', `DNS server error: ${err.message}`, verbose)
+    const onBindError = (err: Error): void => {
+      debugLog('dns', `DNS server bind error: ${err.message}`, verbose)
       try { server.close() }
       catch {}
-      if (dnsServer === server)
-        dnsServer = null
       resolve(false)
-    })
+    }
+
+    server.once('error', onBindError)
 
     server.on('message', (msg, rinfo) => {
       try {
         const response = buildDnsReplyForPacket(msg, configuredDomains)
         if (!response)
           return
-        dnsServer?.send(response, rinfo.port, rinfo.address)
+        server.send(response, rinfo.port, rinfo.address, (sendErr) => {
+          if (sendErr)
+            debugLog('dns', `DNS send error to ${rinfo.address}:${rinfo.port}: ${sendErr.message}`, verbose)
+        })
       }
       catch (err) {
         debugLog('dns', `Error processing DNS query: ${err}`, verbose)
       }
     })
 
-    server.on('listening', () => {
+    server.once('listening', () => {
+      bound = true
+      server.off('error', onBindError)
+      // Once listening, log transient UDP errors without tearing down the server.
+      server.on('error', (err) => {
+        debugLog('dns', `Transient DNS socket error (continuing): ${err.message}`, verbose)
+      })
+      dnsServer = server
       const address = server.address()
       debugLog('dns', `DNS server listening on ${address.address}:${address.port}`, verbose)
       resolve(true)
@@ -307,14 +347,18 @@ export async function startDnsServer(domains: string[], verbose?: boolean, repla
       server.bind(DNS_PORT, '127.0.0.1')
     }
     catch (err) {
-      debugLog('dns', `Failed to bind DNS server: ${err}`, verbose)
-      try { server.close() }
-      catch {}
-      if (dnsServer === server)
-        dnsServer = null
-      resolve(false)
+      if (!bound) {
+        debugLog('dns', `Failed to bind DNS server: ${err}`, verbose)
+        try { server.close() }
+        catch {}
+        resolve(false)
+      }
     }
+  }).finally(() => {
+    dnsStartPromise = null
   })
+
+  return dnsStartPromise
 }
 
 export function stopDnsServer(verbose?: boolean): void {
@@ -453,9 +497,15 @@ function assertSafeBasename(basename: string): void {
   }
 }
 
-async function writeResolverFile(basename: string, verbose?: boolean): Promise<void> {
+async function writeResolverFile(basename: string, verbose?: boolean): Promise<boolean> {
   assertSafeBasename(basename)
   const targetPath = resolverFilePath(basename)
+  // Never overwrite a non-rpx user/VPN/Valet resolver file.
+  const existing = await readResolverFile(basename).catch(() => null)
+  if (existing !== null && !contentLooksLikeRpxResolver(existing)) {
+    debugLog('dns', `Refusing to overwrite non-rpx resolver file ${targetPath}`, verbose)
+    return false
+  }
   const content = resolverFileContent()
   const { execSudoFileSync, isProcessElevated } = await import('./utils')
   if (isProcessElevated()) {
@@ -467,11 +517,19 @@ async function writeResolverFile(basename: string, verbose?: boolean): Promise<v
     execSudoFileSync('tee', [targetPath], content)
   }
   debugLog('dns', `Created ${targetPath}`, verbose)
+  return true
 }
 
-async function removeResolverFile(basename: string, verbose?: boolean): Promise<void> {
+async function removeResolverFile(basename: string, verbose?: boolean): Promise<boolean> {
   assertSafeBasename(basename)
   const targetPath = resolverFilePath(basename)
+  const existing = await readResolverFile(basename).catch(() => null)
+  if (existing === null)
+    return true // already gone
+  if (!contentLooksLikeRpxResolver(existing)) {
+    debugLog('dns', `Refusing to remove non-rpx resolver file ${targetPath}`, verbose)
+    return false
+  }
   const { execSudoFileSync, isProcessElevated } = await import('./utils')
   if (isProcessElevated()) {
     await fsp.rm(targetPath, { force: true })
@@ -480,6 +538,7 @@ async function removeResolverFile(basename: string, verbose?: boolean): Promise<
     execSudoFileSync('rm', ['-f', '--', targetPath])
   }
   debugLog('dns', `Removed ${targetPath}`, verbose)
+  return true
 }
 
 /**
@@ -489,44 +548,57 @@ export async function setupResolver(verbose?: boolean, domains?: string[]): Prom
   return setupDevelopmentDns({ domains: domains ?? [], verbose })
 }
 
-async function installResolvers(basenames: string[], verbose?: boolean): Promise<boolean> {
+async function installResolvers(basenames: string[], verbose?: boolean): Promise<string[] | null> {
   if (process.platform !== 'darwin')
-    return true
+    return basenames
 
   const { authorizeSystemAccess } = await import('./utils')
   if (!authorizeSystemAccess({ interactive: false })) {
     debugLog('dns', 'No elevated or cached sudo credentials, cannot create resolver files', verbose)
-    return false
+    return null
   }
 
   try {
-    for (const basename of basenames)
-      await writeResolverFile(basename, verbose)
-    await flushDnsCache(verbose)
-    return true
+    const written: string[] = []
+    for (const basename of basenames) {
+      if (await writeResolverFile(basename, verbose))
+        written.push(basename)
+    }
+    if (written.length > 0)
+      await flushDnsCache(verbose)
+    return written
   }
   catch (err) {
     debugLog('dns', `Failed to create resolver file: ${err}`, verbose)
-    return false
+    return null
   }
 }
 
-async function uninstallResolvers(basenames: string[], verbose?: boolean): Promise<void> {
-  if (process.platform !== 'darwin')
-    return
+async function uninstallResolvers(basenames: string[], verbose?: boolean): Promise<{ removed: string[], remaining: string[] }> {
+  if (process.platform !== 'darwin' || basenames.length === 0)
+    return { removed: [], remaining: [] }
 
   const { authorizeSystemAccess } = await import('./utils')
   if (!authorizeSystemAccess({ interactive: false }))
-    return
+    return { removed: [], remaining: [...basenames] }
 
-  try {
-    for (const basename of basenames)
-      await removeResolverFile(basename, verbose)
+  const removed: string[] = []
+  const remaining: string[] = []
+  for (const basename of basenames) {
+    try {
+      if (await removeResolverFile(basename, verbose))
+        removed.push(basename)
+      else
+        remaining.push(basename)
+    }
+    catch (err) {
+      debugLog('dns', `Failed to remove resolver file ${basename}: ${err}`, verbose)
+      remaining.push(basename)
+    }
+  }
+  if (removed.length > 0)
     await flushDnsCache(verbose)
-  }
-  catch (err) {
-    debugLog('dns', `Failed to remove resolver files: ${err}`, verbose)
-  }
+  return { removed, remaining }
 }
 
 /** Remove legacy whole-TLD resolver files (e.g. `/etc/resolver/com`). */
@@ -534,14 +606,15 @@ export async function removeLegacyTldResolvers(verbose?: boolean): Promise<strin
   if (process.platform !== 'darwin')
     return []
 
-  const removed: string[] = []
+  const candidates: string[] = []
   for (const label of LEGACY_TLD_RESOLVER_LABELS) {
-    const content = await readResolverFile(label)
-    if (content && contentLooksLikeRpxResolver(content)) {
-      await uninstallResolvers([label], verbose)
-      removed.push(label)
-    }
+    const content = await readResolverFile(label).catch(() => null)
+    if (content && contentLooksLikeRpxResolver(content))
+      candidates.push(label)
   }
+  if (candidates.length === 0)
+    return []
+  const { removed } = await uninstallResolvers(candidates, verbose)
   return removed
 }
 
@@ -555,13 +628,17 @@ export async function setupDevelopmentDns(opts: DevelopmentDnsOptions): Promise<
     return false
 
   const basenames = resolverBasenamesForDomains(domains)
+  let attachedToExisting = false
   let started = await startDnsServer(domains, opts.verbose, opts.replace)
   if (!started) {
     const probeHost = domains[0]
-    if (probeHost && await isRpxDevelopmentDnsAnswering(probeHost))
+    if (probeHost && await isRpxDevelopmentDnsAnswering(probeHost)) {
       started = true
-    else
+      attachedToExisting = true
+    }
+    else {
       debugLog('dns', 'Dev DNS server not available on 127.0.0.1:15353', opts.verbose)
+    }
   }
 
   if (!started)
@@ -571,51 +648,99 @@ export async function setupDevelopmentDns(opts: DevelopmentDnsOptions): Promise<
   if (!installed)
     return false
 
+  // When attaching to a DNS server already owned by another live process (e.g.
+  // the daemon), preserve its ownerPid and merge domains/resolvers so our exit
+  // doesn't trigger stale-DNS teardown under the running daemon.
+  const existingState = attachedToExisting ? await loadDnsState(rpxDir) : null
+  const keepExistingOwner = Boolean(
+    existingState?.ownerPid
+    && existingState.ownerPid !== process.pid
+    && isPidAlive(existingState.ownerPid),
+  )
+  const mergedResolvers = keepExistingOwner
+    ? [...new Set([...(existingState?.resolvers ?? []), ...installed])].sort()
+    : installed
+  const mergedDomains = keepExistingOwner
+    ? [...new Set([...(existingState?.domains ?? []), ...domains])].sort()
+    : domains
+
   const state: DnsState = {
     version: DNS_STATE_VERSION,
-    resolvers: basenames,
-    domains,
-    ownerPid: opts.ownerPid ?? process.pid,
+    resolvers: mergedResolvers,
+    domains: mergedDomains,
+    ownerPid: keepExistingOwner ? existingState!.ownerPid : (opts.ownerPid ?? process.pid),
     updatedAt: new Date().toISOString(),
   }
   await saveDnsState(rpxDir, state)
   return true
 }
 
+let dnsSyncInFlight = false
+let dnsSyncPending: { entries: RegistryEntry[], opts: { rpxDir?: string, verbose?: boolean, ownerPid?: number } } | null = null
+
 /**
  * Sync resolver + DNS state to the current set of registry hosts (daemon mode).
+ * Serialized latest-wins so rapid registry updates never interleave out of order.
  */
 export async function syncDevelopmentDnsFromRegistry(
   entries: RegistryEntry[],
   opts: { rpxDir?: string, verbose?: boolean, ownerPid?: number } = {},
 ): Promise<void> {
-  const domains = entries.map(e => e.to).filter(Boolean)
-  const rpxDir = opts.rpxDir ?? getDaemonRpxDir()
-  const wanted = resolverBasenamesForDomains(domains)
-  const state = await loadDnsState(rpxDir)
-  const previous = state?.resolvers ?? []
-  const toRemove = previous.filter(b => !wanted.includes(b))
-
-  if (toRemove.length > 0)
-    await uninstallResolvers(toRemove, opts.verbose)
-
-  if (wanted.length === 0) {
-    stopDnsServer(opts.verbose)
-    await clearDnsState(rpxDir)
+  dnsSyncPending = { entries, opts }
+  if (dnsSyncInFlight)
     return
-  }
+  dnsSyncInFlight = true
+  try {
+    while (dnsSyncPending) {
+      const batch = dnsSyncPending
+      dnsSyncPending = null
+      const domains = batch.entries.map(e => e.to).filter(Boolean)
+      const rpxDir = batch.opts.rpxDir ?? getDaemonRpxDir()
+      const wanted = resolverBasenamesForDomains(domains)
+      const state = await loadDnsState(rpxDir)
+      const previous = state?.resolvers ?? []
+      const toRemove = previous.filter(b => !wanted.includes(b))
 
-  await setupDevelopmentDns({
-    domains,
-    rpxDir,
-    verbose: opts.verbose,
-    ownerPid: opts.ownerPid ?? process.pid,
-    replace: true,
-  })
+      let unremoved: string[] = []
+      if (toRemove.length > 0) {
+        const res = await uninstallResolvers(toRemove, batch.opts.verbose)
+        unremoved = res.remaining
+      }
+
+      if (wanted.length === 0) {
+        stopDnsServer(batch.opts.verbose)
+        if (unremoved.length === 0) {
+          await clearDnsState(rpxDir)
+        }
+        else {
+          await saveDnsState(rpxDir, {
+            version: DNS_STATE_VERSION,
+            resolvers: unremoved,
+            domains: [],
+            ownerPid: batch.opts.ownerPid ?? process.pid,
+            updatedAt: new Date().toISOString(),
+          })
+        }
+        continue
+      }
+
+      await setupDevelopmentDns({
+        domains,
+        rpxDir,
+        verbose: batch.opts.verbose,
+        ownerPid: batch.opts.ownerPid ?? process.pid,
+        replace: true,
+      })
+    }
+  }
+  finally {
+    dnsSyncInFlight = false
+  }
 }
 
 /**
  * Stop DNS and remove all resolver files recorded in state (plus legacy TLD files).
+ * Only clears `dns-state.json` when all tracked resolvers were actually removed.
  */
 export async function tearDownDevelopmentDns(opts: { rpxDir?: string, verbose?: boolean } = {}): Promise<void> {
   const rpxDir = opts.rpxDir ?? getDaemonRpxDir()
@@ -623,9 +748,20 @@ export async function tearDownDevelopmentDns(opts: { rpxDir?: string, verbose?: 
 
   const state = await loadDnsState(rpxDir)
   const fromState = state?.resolvers ?? []
-  await uninstallResolvers(fromState, opts.verbose)
+  const { remaining } = await uninstallResolvers(fromState, opts.verbose)
   await removeLegacyTldResolvers(opts.verbose)
-  await clearDnsState(rpxDir)
+  if (remaining.length === 0) {
+    await clearDnsState(rpxDir)
+  }
+  else {
+    await saveDnsState(rpxDir, {
+      version: DNS_STATE_VERSION,
+      resolvers: remaining,
+      domains: state?.domains ?? [],
+      ownerPid: null,
+      updatedAt: new Date().toISOString(),
+    })
+  }
 }
 
 /**

@@ -1,8 +1,8 @@
-import { randomUUID } from 'node:crypto'
 import * as fsp from 'node:fs/promises'
 import { homedir } from 'node:os'
 import * as path from 'node:path'
 import { log } from './logger'
+import { writeFileAtomic } from './utils'
 
 export const DNS_STATE_VERSION = 1 as const
 export const RPX_DNS_STATE_FILE = 'dns-state.json'
@@ -67,9 +67,7 @@ export async function loadDnsState(rpxDir: string = defaultRpxDir()): Promise<Dn
 export async function saveDnsState(rpxDir: string, state: DnsState): Promise<void> {
   await fsp.mkdir(rpxDir, { recursive: true })
   const finalPath = getDnsStatePath(rpxDir)
-  const tmpPath = `${finalPath}.tmp.${process.pid}.${randomUUID().slice(0, 8)}`
-  await fsp.writeFile(tmpPath, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
-  await fsp.rename(tmpPath, finalPath)
+  await writeFileAtomic(finalPath, `${JSON.stringify(state, null, 2)}\n`)
 }
 
 export async function clearDnsState(rpxDir: string): Promise<void> {

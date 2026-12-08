@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import * as process from 'node:process'
 import { isPidAlive } from './registry'
@@ -40,11 +41,64 @@ export const RPX_HOSTS_MARKER = '# rpx'
 const LEGACY_HOSTS_MARKER = '# Added by rpx'
 const LOOPBACK_ADDRESSES = new Set(['127.0.0.1', '::1'])
 
-/** Serialize read-modify-write operations in-process to prevent lost updates between add/remove/GC. */
+/** Serialize read-modify-write operations both in-process and across processes. */
 let hostsWriteChain: Promise<void> = Promise.resolve()
 
+async function acquireCrossProcessHostsLock(): Promise<() => Promise<void>> {
+  const lockPath = path.join(os.tmpdir(), 'rpx-hosts.lock')
+  const deadline = Date.now() + 5000
+  while (Date.now() < deadline) {
+    try {
+      const fh = await fs.promises.open(lockPath, 'wx', 0o644)
+      try {
+        await fh.writeFile(`${process.pid}\n`, 'utf8')
+      }
+      finally {
+        await fh.close().catch(() => {})
+      }
+      return async () => {
+        await fs.promises.unlink(lockPath).catch(() => {})
+      }
+    }
+    catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST')
+        return async () => {}
+      try {
+        const stat = await fs.promises.stat(lockPath)
+        const raw = await fs.promises.readFile(lockPath, 'utf8').catch(() => '')
+        const pid = Number.parseInt(raw.trim(), 10)
+        if ((Number.isInteger(pid) && !isPidAlive(pid)) || Date.now() - stat.mtimeMs > 15_000) {
+          await fs.promises.unlink(lockPath).catch(() => {})
+          continue
+        }
+      }
+      catch {
+        continue
+      }
+      await new Promise(resolve => setTimeout(resolve, 25))
+    }
+  }
+  return async () => {}
+}
+
 function withHostsLock<T>(fn: () => Promise<T>): Promise<T> {
-  const run = hostsWriteChain.then(fn, fn)
+  const run = hostsWriteChain.then(async () => {
+    const release = await acquireCrossProcessHostsLock()
+    try {
+      return await fn()
+    }
+    finally {
+      await release()
+    }
+  }, async () => {
+    const release = await acquireCrossProcessHostsLock()
+    try {
+      return await fn()
+    }
+    finally {
+      await release()
+    }
+  })
   hostsWriteChain = run.then(() => undefined, () => undefined)
   return run
 }
@@ -114,9 +168,10 @@ export interface HostsFilterResult {
  *     user, and a missing marker must not become a deletion license.
  */
 export function filterRpxHostsEntries(content: string, hostsToRemove: string[]): HostsFilterResult {
+  const eol = detectEol(content)
   const removal = new Set(hostsToRemove.map(h => h.trim().toLowerCase()).filter(Boolean))
   const removed = new Set<string>()
-  const lines = content.split('\n')
+  const lines = content.split(/\r?\n/)
   const out: string[] = []
 
   let i = 0
@@ -182,7 +237,7 @@ export function filterRpxHostsEntries(content: string, hostsToRemove: string[]):
   while (out.length > 0 && (out[out.length - 1] as string).trim() === '')
     out.pop()
 
-  return { content: `${out.join('\n')}\n`, removed: [...removed] }
+  return { content: `${out.join(eol)}${eol}`, removed: [...removed] }
 }
 
 export interface StaleRpxHostsResult {
@@ -260,10 +315,24 @@ async function writeHostsFile(content: string, verbose?: boolean): Promise<void>
     }
   }
 
-  // Non-elevated POSIX: pipe the new hosts content straight over stdin to `tee`
-  // under sudo — no `/tmp` file, no shell interpolation, no password in argv.
-  debugLog('hosts', `Writing ${hostsFilePath} via sudo tee`, verbose)
-  execSudoFileSync('tee', [hostsFilePath], content)
+  // Non-elevated POSIX: write atomically via a temp file in the same directory
+  // under sudo (passing hostsFilePath as $1, never shell-interpolating it) so
+  // concurrent readers never see a truncated `/etc/hosts` from `tee`.
+  debugLog('hosts', `Writing ${hostsFilePath} atomically via sudo`, verbose)
+  execSudoFileSync(
+    'sh',
+    [
+      '-c',
+      'dir=$(dirname "$1"); tmp=$(mktemp "$dir/.hosts.rpx.XXXXXX") || exit 1; trap \'rm -f "$tmp"\' EXIT; cat > "$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$1" && trap - EXIT',
+      '_',
+      hostsFilePath,
+    ],
+    content,
+  )
+}
+
+function detectEol(content: string): '\r\n' | '\n' {
+  return content.includes('\r\n') ? '\r\n' : '\n'
 }
 
 export async function addHosts(hosts: string[], verbose?: boolean): Promise<void> {
@@ -299,45 +368,73 @@ export async function addHosts(hosts: string[], verbose?: boolean): Promise<void
         existingContent = await readHostsFile(verbose)
       }
       catch (sudoErr) {
-        console.log('  Could not read hosts file — skipping hosts setup')
-        debugLog('hosts', `sudo read also failed: ${sudoErr}`, verbose)
+        debugLog('hosts', `Could not read hosts file — skipping hosts setup (${sudoErr})`, verbose)
         throw new Error(`Cannot read hosts file: ${sudoErr}`)
       }
 
-      // Exact per-host check: a line for `api.example.test` must not count as
-      // covering `example.test` (and `example.test.evil` must not either).
-      const existingLines = existingContent.split('\n')
-      const newEntries = needsHostsFile.filter(host =>
-        !existingLines.some(line => hostsLineMapsHost(line, host)),
-      )
+      const eol = detectEol(existingContent)
+      const pid = process.pid
 
-      if (newEntries.length === 0) {
+      // Drop stale rpx lines (dead PIDs) for hosts we are adding so daemon GC
+      // won't delete our active host seconds later, then check IPv4/IPv6 coverage.
+      const targetSet = new Set(needsHostsFile)
+      let droppedStale = false
+      const keptLines: string[] = []
+      for (const rawLine of existingContent.split(/\r?\n/)) {
+        const parsed = parseHostsLine(rawLine)
+        if (
+          parsed?.rpxManaged
+          && parsed.rpxPid !== null
+          && LOOPBACK_ADDRESSES.has(parsed.address)
+          && !isPidAlive(parsed.rpxPid)
+          && parsed.names.some(n => targetSet.has(n))
+        ) {
+          droppedStale = true
+          continue
+        }
+        keptLines.push(rawLine)
+      }
+
+      const linesToAdd: string[] = []
+      const updatedHosts: string[] = []
+      for (const host of needsHostsFile) {
+        let hasV4 = false
+        let hasV6 = false
+        for (const line of keptLines) {
+          const parsed = parseHostsLine(line)
+          if (!parsed || !parsed.names.includes(host))
+            continue
+          if (parsed.address === '127.0.0.1')
+            hasV4 = true
+          else if (parsed.address === '::1')
+            hasV6 = true
+        }
+        if (!hasV4)
+          linesToAdd.push(`127.0.0.1 ${host} ${RPX_HOSTS_MARKER}:pid=${pid}`)
+        if (!hasV6)
+          linesToAdd.push(`::1 ${host} ${RPX_HOSTS_MARKER}:pid=${pid}`)
+        if (!hasV4 || !hasV6)
+          updatedHosts.push(host)
+      }
+
+      if (linesToAdd.length === 0 && !droppedStale) {
         debugLog('hosts', 'All hosts already exist in hosts file', verbose)
         return
       }
 
-      // Each line is stamped with this process's PID so the daemon's sweep (or
-      // `removeStaleRpxHosts`) can reap it if this session dies without cleanup.
-      const pid = process.pid
-      const prefix = existingContent.length === 0 || existingContent.endsWith('\n') ? '' : '\n'
-      const hostEntries = newEntries.map(host =>
-        `127.0.0.1 ${host} ${RPX_HOSTS_MARKER}:pid=${pid}\n::1 ${host} ${RPX_HOSTS_MARKER}:pid=${pid}`,
-      ).join('\n')
+      const baseContent = keptLines.join(eol)
+      const prefix = baseContent.length === 0 || baseContent.endsWith(eol) ? '' : eol
+      const nextContent = linesToAdd.length > 0
+        ? `${baseContent}${prefix}${linesToAdd.join(eol)}${eol}`
+        : baseContent
 
       try {
-        await writeHostsFile(`${existingContent}${prefix}${hostEntries}\n`, verbose)
-        console.log(`  Hosts updated: ${newEntries.join(', ')}`)
+        await writeHostsFile(nextContent, verbose)
+        debugLog('hosts', `Hosts updated: ${updatedHosts.join(', ')}`, verbose)
       }
       // eslint-disable-next-line unused-imports/no-unused-vars
       catch (error) {
-        // Don't throw — just tell the user what to add manually
-        console.log('  Could not update hosts file automatically')
-        console.log('  Add these entries to /etc/hosts:')
-        newEntries.forEach((host) => {
-          console.log(`    127.0.0.1 ${host}`)
-          console.log(`    ::1 ${host}`)
-        })
-        console.log(`  Or run: sudo nano ${hostsFilePath}`)
+        debugLog('hosts', `Could not update hosts file automatically for: ${updatedHosts.join(', ')}`, verbose)
       }
     }
     catch (err) {
