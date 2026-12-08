@@ -1,7 +1,9 @@
 import type { MultiProxyConfig, PathRewrite, ProxyConfigs, ProxyOption, ProxyOptions, SingleProxyConfig } from './types'
 import { execFileSync, execSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import { Logger } from '@stacksjs/clarity'
+import { canonicalizeRoutePath, normalizePathPrefix } from './host-routes'
 
 const logger = new Logger('rpx', {
   showTags: false,
@@ -78,24 +80,40 @@ function isSudoAuthError(err: unknown): boolean {
 }
 
 /**
- * Execute an executable directly with sudo (no shell interpolation), feeding
- * `SUDO_PASSWORD` over stdin when set rather than exposing it in argv.
+ * Atomically write a UTF-8 file by writing to a sibling temp file, applying
+ * permissions, and renaming. Always unlinks the temp file on failure so
+ * private keys or partial configs are never leaked on disk.
+ */
+export async function writeFileAtomic(filePath: string, content: string, mode?: number): Promise<void> {
+  const tmpPath = `${filePath}.tmp.${process.pid}.${randomUUID().slice(0, 8)}`
+  try {
+    await fs.writeFile(tmpPath, content, mode !== undefined ? { encoding: 'utf8', mode } : 'utf8')
+    if (mode !== undefined)
+      await fs.chmod(tmpPath, mode).catch(() => {})
+    await fs.rename(tmpPath, filePath)
+  }
+  catch (err) {
+    await fs.unlink(tmpPath).catch(() => {})
+    throw err
+  }
+}
+
+/**
+ * Execute an executable directly with sudo (no shell interpolation).
+ *
+ * SECURITY: Never concatenate `SUDO_PASSWORD` with command `input` on stdin.
+ * When sudo credentials are already cached (or NOPASSWD is set), `sudo -S`
+ * does not consume a password line and forwards the raw password directly to
+ * the target command (e.g. writing plaintext passwords into `/etc/hosts` or
+ * `/etc/resolver/*`). Instead we try `sudo -n` first; if auth is required and
+ * `SUDO_PASSWORD` is set, we validate credentials separately via `sudo -S -v`
+ * (no command stdin) and then re-run `sudo -n` with `input` alone.
  */
 export function execSudoFileSync(file: string, args: string[], input?: string): string {
   if (isProcessElevated()) {
     return execFileSync(file, args, {
       encoding: 'utf-8',
       input,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    })
-  }
-
-  const sudoPassword = getSudoPassword()
-  if (sudoPassword) {
-    const stdinPayload = input !== undefined ? `${sudoPassword}\n${input}` : `${sudoPassword}\n`
-    return execFileSync('sudo', ['-S', '-p', '', '--', file, ...args], {
-      encoding: 'utf-8',
-      input: stdinPayload,
       stdio: ['pipe', 'pipe', 'pipe'],
     })
   }
@@ -108,9 +126,39 @@ export function execSudoFileSync(file: string, args: string[], input?: string): 
     })
   }
   catch (err) {
-    if (isSudoAuthError(err))
+    if (!isSudoAuthError(err))
+      throw err
+
+    const sudoPassword = getSudoPassword()
+    if (!sudoPassword)
       throw new Error('sudo required but no cached credentials (set SUDO_PASSWORD in .env or run sudo -v)')
-    throw err
+
+    // Authenticate sudo credentials separately with NO command stdin payload.
+    execFileSync('sudo', ['-S', '-p', '', '-v'], {
+      encoding: 'utf-8',
+      input: `${sudoPassword}\n`,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+
+    try {
+      return execFileSync('sudo', ['-n', '--', file, ...args], {
+        encoding: 'utf-8',
+        input,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      })
+    }
+    catch (retryErr) {
+      // Only when no command stdin is passed (e.g. timestamp_timeout=0), allow
+      // direct `sudo -S` with password-only stdin. Never mix password + input.
+      if (input === undefined && isSudoAuthError(retryErr)) {
+        return execFileSync('sudo', ['-S', '-p', '', '--', file, ...args], {
+          encoding: 'utf-8',
+          input: `${sudoPassword}\n`,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        })
+      }
+      throw retryErr
+    }
   }
 }
 
@@ -211,27 +259,49 @@ const SENSITIVE_KEYS = new Set([
   'ca',
   'rootca',
   'password',
+  'passphrase',
   'sudo_password',
+  'authorization',
+  'cookie',
+  'set-cookie',
+  'apikey',
+  'api_key',
 ])
-const PEM_BLOCK_RE = /-----BEGIN [A-Z ]+-----[\s\S]*?-----END [A-Z ]+-----/
+const PEM_BLOCK_RE = /-----BEGIN [A-Z0-9 -]+-----[\s\S]*?-----END [A-Z0-9 -]+-----/
+const HTTP_SCHEME_RE = /^https?:\/\//i
 
 function isSensitiveKey(key: string): boolean {
   const normalized = key.toLowerCase()
   return SENSITIVE_KEYS.has(normalized)
     || normalized.endsWith('password')
+    || normalized.endsWith('passphrase')
     || normalized.includes('secret')
     || normalized.includes('token')
 }
 
-export function redactSensitive(value: unknown): unknown {
-  if (Array.isArray(value))
-    return value.map(item => redactSensitive(item))
-
+export function redactSensitive(value: unknown, seen: WeakSet<object> = new WeakSet<object>()): unknown {
   if (typeof value === 'string')
     return PEM_BLOCK_RE.test(value) ? REDACTED : value
 
   if (!value || typeof value !== 'object')
     return value
+
+  if (value instanceof Date)
+    return value.toISOString()
+
+  if (value instanceof Error) {
+    return {
+      name: value.name,
+      message: PEM_BLOCK_RE.test(value.message) ? REDACTED : value.message,
+    }
+  }
+
+  if (seen.has(value))
+    return '[circular]'
+  seen.add(value)
+
+  if (Array.isArray(value))
+    return value.map(item => redactSensitive(item, seen))
 
   const output: Record<string, unknown> = {}
   for (const [key, nested] of Object.entries(value)) {
@@ -240,7 +310,7 @@ export function redactSensitive(value: unknown): unknown {
       continue
     }
 
-    output[key] = redactSensitive(nested)
+    output[key] = redactSensitive(nested, seen)
   }
 
   return output
@@ -257,13 +327,13 @@ export function extractHostname(options: ProxyOption | ProxyOptions): string[] {
   if (isMultiProxyOptions(options)) {
     return options.proxies.map((proxy) => {
       const domain = proxy.to || 'stacks.localhost'
-      return domain.startsWith('http') ? new URL(domain).hostname : domain
+      return HTTP_SCHEME_RE.test(domain) ? new URL(domain).hostname : domain
     })
   }
 
   if (isSingleProxyOptions(options)) {
     const domain = options.to || 'stacks.localhost'
-    return [domain.startsWith('http') ? new URL(domain).hostname : domain]
+    return [HTTP_SCHEME_RE.test(domain) ? new URL(domain).hostname : domain]
   }
 
   return ['stacks.localhost']
@@ -339,12 +409,17 @@ export function resolvePathRewrite(
   if (!rewrites || rewrites.length === 0)
     return null
 
+  const canonical = canonicalizeRoutePath(pathname)
   for (const rewrite of rewrites) {
-    if (pathname === rewrite.from || pathname.startsWith(`${rewrite.from}/`)) {
-      const targetHost = rewrite.to.startsWith('http') ? new URL(rewrite.to).host : rewrite.to
-      const targetPath = rewrite.stripPrefix === true
-        ? (pathname.slice(rewrite.from.length) || '/')
-        : pathname
+    const from = normalizePathPrefix(rewrite.from)
+    const matched = from === '/'
+      ? true
+      : (canonical === from || canonical.startsWith(`${from}/`))
+    if (matched) {
+      const targetHost = HTTP_SCHEME_RE.test(rewrite.to) ? new URL(rewrite.to).host : rewrite.to
+      const targetPath = rewrite.stripPrefix === true && from !== '/'
+        ? (canonical.slice(from.length) || '/')
+        : canonical
       return { targetHost, targetPath }
     }
   }
