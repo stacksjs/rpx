@@ -35,13 +35,14 @@ if (!fs.existsSync(sslDir)) {
   process.exit(1)
 }
 
-// Find all certificate files
+// Find all certificate files (include singleton rpx-root-ca.crt as well as legacy *.ca.crt)
 const files = fs.readdirSync(sslDir)
-const caCerts = files.filter(file => file.endsWith('.ca.crt'))
-const serverCerts = files.filter(file => file.endsWith('.crt') && !file.endsWith('.ca.crt'))
+const isCaCertFile = file => file === 'rpx-root-ca.crt' || file.endsWith('.ca.crt')
+const caCerts = files.filter(isCaCertFile)
+const serverCerts = files.filter(file => file.endsWith('.crt') && !isCaCertFile(file))
 
 if (caCerts.length === 0) {
-  console.error(`${colors.red}No Root CA certificates (*.ca.crt) found in ${sslDir}${colors.reset}`)
+  console.error(`${colors.red}No Root CA certificates (rpx-root-ca.crt or *.ca.crt) found in ${sslDir}${colors.reset}`)
   console.error(`${colors.yellow}Please run 'rpx start' first to generate certificates${colors.reset}`)
   process.exit(1)
 }
@@ -59,6 +60,9 @@ const platform = os.platform()
 console.log(`\n${colors.blue}${colors.bold}Trusting CA certificates on ${platform}...${colors.reset}`)
 
 try {
+  let succeeded = 0
+  let failed = 0
+
   if (platform === 'darwin') {
     const loginKeychain = path.join(os.homedir(), 'Library', 'Keychains', 'login.keychain-db')
     console.log(`${colors.yellow}This may prompt for your password...${colors.reset}`)
@@ -71,8 +75,10 @@ try {
         execFileSync('sudo', ['security', 'add-trusted-cert', '-d', '-r', 'trustRoot', '-k', '/Library/Keychains/System.keychain', certPath], { stdio: 'inherit' })
         execFileSync('security', ['add-trusted-cert', '-d', '-r', 'trustRoot', '-k', loginKeychain, certPath], { stdio: 'inherit' })
         console.log(`${colors.green}Successfully trusted CA certificate: ${cert}${colors.reset}`)
+        succeeded++
       }
       catch (error) {
+        failed++
         console.error(`${colors.red}Failed to trust CA certificate: ${cert}${colors.reset}`)
         console.error(error instanceof Error ? error.message : String(error))
       }
@@ -81,17 +87,22 @@ try {
   else if (platform === 'linux') {
     console.log(`${colors.yellow}This may prompt for your password...${colors.reset}`)
 
-    const certDir = '/usr/local/share/ca-certificates/rpx'
+    const hasUpdateCaTrust = fs.existsSync('/usr/bin/update-ca-trust') || fs.existsSync('/sbin/update-ca-trust')
+    const certDir = hasUpdateCaTrust ? '/etc/pki/ca-trust/source/anchors' : '/usr/local/share/ca-certificates/rpx'
     execFileSync('sudo', ['mkdir', '-p', certDir], { stdio: 'inherit' })
 
     for (const cert of caCerts) {
       const certPath = path.join(sslDir, cert)
       console.log(`${colors.blue}Installing CA certificate: ${cert}${colors.reset}`)
       execFileSync('sudo', ['cp', certPath, path.join(certDir, cert)], { stdio: 'inherit' })
+      succeeded++
     }
 
     console.log(`${colors.blue}Updating CA certificates...${colors.reset}`)
-    execFileSync('sudo', ['update-ca-certificates'], { stdio: 'inherit' })
+    if (hasUpdateCaTrust)
+      execFileSync('sudo', ['update-ca-trust', 'extract'], { stdio: 'inherit' })
+    else
+      execFileSync('sudo', ['update-ca-certificates'], { stdio: 'inherit' })
     console.log(`${colors.green}Successfully installed CA certificates${colors.reset}`)
   }
   else if (platform === 'win32') {
@@ -105,8 +116,10 @@ try {
         // Use certutil directly with argv array — no temporary PowerShell script or string interpolation.
         execFileSync('certutil', ['-addstore', '-f', 'ROOT', certPath], { stdio: 'inherit' })
         console.log(`${colors.green}Successfully trusted CA certificate: ${cert}${colors.reset}`)
+        succeeded++
       }
       catch (error) {
+        failed++
         console.error(`${colors.red}Failed to trust CA certificate: ${cert}${colors.reset}`)
         console.error(error instanceof Error ? error.message : String(error))
       }
@@ -115,6 +128,12 @@ try {
   else {
     console.log(`${colors.red}Automatic certificate trust is not supported on ${platform}${colors.reset}`)
     console.log(`${colors.yellow}Please manually trust the CA certificates in ${sslDir}${colors.reset}`)
+    process.exit(1)
+  }
+
+  if (failed > 0 && succeeded === 0) {
+    console.error(`${colors.red}Failed to trust all ${failed} CA certificate(s).${colors.reset}`)
+    process.exit(1)
   }
 
   console.log(`\n${colors.blue}${colors.bold}===== Browser Instructions =====${colors.reset}`)
@@ -123,6 +142,10 @@ try {
   console.log(`2. If you still see warnings in Chrome/Edge/Arc, type ${colors.green}thisisunsafe${colors.reset} on the warning page`)
   console.log(`   (you won't see what you're typing, but it will bypass the warning)`)
 
+  if (failed > 0) {
+    console.warn(`\n${colors.yellow}${colors.bold}Completed with warnings: ${succeeded} trusted, ${failed} failed.${colors.reset}`)
+    process.exit(1)
+  }
   console.log(`\n${colors.green}${colors.bold}Certificate trust process completed!${colors.reset}`)
 }
 catch (error) {

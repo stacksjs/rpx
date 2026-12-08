@@ -9,5 +9,5 @@ This folder contains the following GitHub Actions:
   - runs on `ubuntu-latest`
 - [Release][Release] - automates the release process & changelog generation
 
-[CI]: ./workflows/ci.yml
-[Release]: ./workflows/release.yml
+[CI]: ./ci.yml
+[Release]: ./release.yml

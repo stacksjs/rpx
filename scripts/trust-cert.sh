@@ -30,12 +30,12 @@ printf '%bFound these certificates:%b\n' "$GREEN" "$NC"
 CERTS=()
 while IFS= read -r -d '' cert_file; do
   CERTS+=("$cert_file")
-done < <(find "$SSL_DIR" -maxdepth 2 -name "*.crt" -not -name "*.ca.crt" -print0)
+done < <(find "$SSL_DIR" -maxdepth 2 -name "*.crt" -not -name "*.ca.crt" -not -name "rpx-root-ca.crt" -print0)
 
 CA_CERTS=()
 while IFS= read -r -d '' ca_file; do
   CA_CERTS+=("$ca_file")
-done < <(find "$SSL_DIR" -maxdepth 2 -name "*.ca.crt" -print0)
+done < <(find "$SSL_DIR" -maxdepth 2 \( -name "*.ca.crt" -o -name "rpx-root-ca.crt" \) -print0)
 
 # List available certificates
 if [[ ${#CERTS[@]} -eq 0 ]] && [[ ${#CA_CERTS[@]} -eq 0 ]]; then
@@ -44,24 +44,32 @@ if [[ ${#CERTS[@]} -eq 0 ]] && [[ ${#CA_CERTS[@]} -eq 0 ]]; then
   exit 1
 fi
 
-# Print found certificates
+# Print found certificates (Bash 3.2 `set -u` safe empty-array guards)
 printf '%bServer Certificates:%b\n' "$YELLOW" "$NC"
-for cert in "${CERTS[@]}"; do
-  subject=$(openssl x509 -noout -subject -in "$cert" | sed 's/^subject=//g')
-  expiry=$(openssl x509 -noout -enddate -in "$cert" | sed 's/^notAfter=//g')
-  printf '- %b%s%b\n' "$GREEN" "$(basename "$cert")" "$NC"
-  printf '  %bSubject:%b %s\n' "$BLUE" "$NC" "$subject"
-  printf '  %bExpires:%b %s\n' "$BLUE" "$NC" "$expiry"
-done
+if [[ ${#CERTS[@]} -gt 0 ]]; then
+  for cert in "${CERTS[@]}"; do
+    subject=$(openssl x509 -noout -subject -in "$cert" | sed 's/^subject=//g')
+    expiry=$(openssl x509 -noout -enddate -in "$cert" | sed 's/^notAfter=//g')
+    printf '- %b%s%b\n' "$GREEN" "$(basename "$cert")" "$NC"
+    printf '  %bSubject:%b %s\n' "$BLUE" "$NC" "$subject"
+    printf '  %bExpires:%b %s\n' "$BLUE" "$NC" "$expiry"
+  done
+else
+  printf '  (none)\n'
+fi
 
 printf '\n%bCA Certificates:%b\n' "$YELLOW" "$NC"
-for cert in "${CA_CERTS[@]}"; do
-  subject=$(openssl x509 -noout -subject -in "$cert" | sed 's/^subject=//g')
-  expiry=$(openssl x509 -noout -enddate -in "$cert" | sed 's/^notAfter=//g')
-  printf '- %b%s%b\n' "$GREEN" "$(basename "$cert")" "$NC"
-  printf '  %bSubject:%b %s\n' "$BLUE" "$NC" "$subject"
-  printf '  %bExpires:%b %s\n' "$BLUE" "$NC" "$expiry"
-done
+if [[ ${#CA_CERTS[@]} -gt 0 ]]; then
+  for cert in "${CA_CERTS[@]}"; do
+    subject=$(openssl x509 -noout -subject -in "$cert" | sed 's/^subject=//g')
+    expiry=$(openssl x509 -noout -enddate -in "$cert" | sed 's/^notAfter=//g')
+    printf '- %b%s%b\n' "$GREEN" "$(basename "$cert")" "$NC"
+    printf '  %bSubject:%b %s\n' "$BLUE" "$NC" "$subject"
+    printf '  %bExpires:%b %s\n' "$BLUE" "$NC" "$expiry"
+  done
+else
+  printf '  (none)\n'
+fi
 
 # Detect OS and provide appropriate instructions
 OS=$(uname -s)
@@ -75,14 +83,18 @@ case "$OS" in
     printf '   %bsudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "<certificate_path>"%b\n' "$GREEN" "$NC"
     printf '\n'
     printf '   For example:\n'
-    for cert in "${CA_CERTS[@]}"; do
-      printf '   %bsudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "%s"%b\n' "$GREEN" "$cert" "$NC"
-    done
+    if [[ ${#CA_CERTS[@]} -gt 0 ]]; then
+      for cert in "${CA_CERTS[@]}"; do
+        printf '   %bsudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "%s"%b\n' "$GREEN" "$cert" "$NC"
+      done
+    fi
     printf '\n'
     printf '2. Or open each CA certificate file in Keychain Access:\n'
-    for cert in "${CA_CERTS[@]}"; do
-      printf '   %bopen "%s"%b\n' "$GREEN" "$cert" "$NC"
-    done
+    if [[ ${#CA_CERTS[@]} -gt 0 ]]; then
+      for cert in "${CA_CERTS[@]}"; do
+        printf '   %bopen "%s"%b\n' "$GREEN" "$cert" "$NC"
+      done
+    fi
     printf '\n'
     printf '3. In Keychain Access, find the certificate, double-click it\n'
     printf '4. Expand the Trust section\n'
@@ -95,17 +107,21 @@ case "$OS" in
     printf '%bTo trust these certificates on Linux:%b\n' "$YELLOW" "$NC"
     printf 'For Ubuntu/Debian-based systems:\n'
     printf '1. Copy the CA certificate to the trusted certificates directory:\n'
-    for cert in "${CA_CERTS[@]}"; do
-      printf '   %bsudo cp "%s" "/usr/local/share/ca-certificates/%s"%b\n' "$GREEN" "$cert" "$(basename "$cert")" "$NC"
-    done
+    if [[ ${#CA_CERTS[@]} -gt 0 ]]; then
+      for cert in "${CA_CERTS[@]}"; do
+        printf '   %bsudo cp "%s" "/usr/local/share/ca-certificates/%s"%b\n' "$GREEN" "$cert" "$(basename "$cert")" "$NC"
+      done
+    fi
     printf '2. Update the CA certificates:\n'
     printf '   %bsudo update-ca-certificates%b\n' "$GREEN" "$NC"
     printf '\n'
     printf 'For Fedora/RHEL-based systems:\n'
     printf '1. Copy the CA certificate to the trust anchors directory:\n'
-    for cert in "${CA_CERTS[@]}"; do
-      printf '   %bsudo cp "%s" "/etc/pki/ca-trust/source/anchors/%s"%b\n' "$GREEN" "$cert" "$(basename "$cert")" "$NC"
-    done
+    if [[ ${#CA_CERTS[@]} -gt 0 ]]; then
+      for cert in "${CA_CERTS[@]}"; do
+        printf '   %bsudo cp "%s" "/etc/pki/ca-trust/source/anchors/%s"%b\n' "$GREEN" "$cert" "$(basename "$cert")" "$NC"
+      done
+    fi
     printf '2. Update the CA trust store:\n'
     printf '   %bsudo update-ca-trust extract%b\n' "$GREEN" "$NC"
   ;;
@@ -115,10 +131,12 @@ case "$OS" in
     printf '%bTo trust these certificates on Windows:%b\n' "$YELLOW" "$NC"
     printf '1. Run Command Prompt as Administrator\n'
     printf '2. For each CA certificate, run:\n'
-    for cert in "${CA_CERTS[@]}"; do
-      winpath=$(printf '%s' "$cert" | sed 's/\//\\/g')
-      printf '   %bcertutil -addstore -f "ROOT" "%s"%b\n' "$GREEN" "$winpath" "$NC"
-    done
+    if [[ ${#CA_CERTS[@]} -gt 0 ]]; then
+      for cert in "${CA_CERTS[@]}"; do
+        winpath=$(printf '%s' "$cert" | sed 's/\//\\/g')
+        printf '   %bcertutil -addstore -f "ROOT" "%s"%b\n' "$GREEN" "$winpath" "$NC"
+      done
+    fi
   ;;
 
   *)
