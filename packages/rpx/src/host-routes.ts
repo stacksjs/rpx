@@ -40,27 +40,48 @@ export interface PathRoute<T> {
 export type HostRoutes<T> = Map<string, Array<PathRoute<T>>>
 
 /**
+ * Decode valid percent-encoded sequences even when the string also contains
+ * malformed `%` escapes (e.g. `/%61dmin/%ZZ` -> `/admin/%ZZ`) so a trailing
+ * invalid `%ZZ` can never defeat path canonicalization or route/auth matching.
+ */
+function lenientDecodePercent(input: string): string {
+  try {
+    return decodeURIComponent(input)
+  }
+  catch {
+    return input.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seq) => {
+      try {
+        return decodeURIComponent(seq)
+      }
+      catch {
+        // Fall back to byte-by-byte ASCII decoding for valid ASCII hex pairs.
+        return seq.replace(/%[0-9A-Fa-f]{2}/g, (pair) => {
+          const code = Number.parseInt(pair.slice(1), 16)
+          return code < 0x80 ? String.fromCharCode(code) : pair
+        })
+      }
+    })
+  }
+}
+
+/**
  * Canonicalize an incoming URL pathname for route/auth matching so `//admin`,
- * `/%61dmin`, or `/foo/../admin` cannot bypass path-scoped routing or auth.
+ * `/%61dmin`, `/\admin`, `/%61dmin/%ZZ`, or `/foo/../admin` cannot bypass
+ * path-scoped routing or auth.
  */
 export function canonicalizeRoutePath(pathname: string): string {
-  // Fast path for ordinary normalized paths without `%`, `//`, or `.` segments.
+  // Fast path for ordinary normalized paths without `%`, `\`, `//`, or `.` segments.
   if (
     pathname.length > 0
     && pathname.charCodeAt(0) === 47
     && !pathname.includes('%')
+    && !pathname.includes('\\')
     && !pathname.includes('//')
     && !pathname.includes('/.')
   ) {
     return pathname
   }
-  let decoded = pathname
-  try {
-    decoded = decodeURIComponent(pathname)
-  }
-  catch {
-    decoded = pathname
-  }
+  const decoded = lenientDecodePercent(pathname).replace(/\\/g, '/')
   const normalized = path.posix.normalize(`/${decoded}`)
   return normalized.replace(/^\/+/, '/')
 }
@@ -136,13 +157,11 @@ export function buildHostRoutes<T>(
  */
 export function matchHostList<T>(table: HostRoutes<T>, hostname: string): Array<PathRoute<T>> | undefined {
   const h = normalizeHostKey(hostname)
-  if (!h)
+  if (!h || h.startsWith('.') || h.includes('..') || h.includes('*'))
     return undefined
   const exact = table.get(h)
   if (exact !== undefined)
     return exact
-  if (h.startsWith('.'))
-    return undefined
 
   let dot = h.indexOf('.', 1)
   while (dot !== -1) {

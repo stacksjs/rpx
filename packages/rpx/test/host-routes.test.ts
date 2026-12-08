@@ -117,4 +117,14 @@ describe('matchHostRoute — path precedence within a host', () => {
     expect(matchHostRoute(t, 'a.com', '/anything')).toBe('a')
     expect(matchHostRoute(t, 'b.com', '/x/y')).toBe('b')
   })
+
+  it('canonicalizes malformed percent-encodings and backslashes so path-scoped routes cannot be bypassed', () => {
+    const t = buildHostRoutes([
+      { host: 'app.com', path: '/admin', route: 'admin' },
+      { host: 'app.com', path: '/', route: 'public' },
+    ])
+    expect(matchHostRoute(t, 'app.com', '/%61dmin/%ZZ')).toBe('admin')
+    expect(matchHostRoute(t, 'app.com', '/\\admin/users')).toBe('admin')
+    expect(matchHostRoute(t, 'app.com', '/%5cadmin')).toBe('admin')
+  })
 })

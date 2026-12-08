@@ -80,4 +80,13 @@ describe('createProxyFetchHandler redirect routes', () => {
     const res = await handler(req('https://very-good-adblock.org/'))
     expect(res?.status).toBe(401)
   })
+
+  it('rejects empty-host scheme URLs, preserves fragments, and prevents /\\ open redirects', () => {
+    expect(() => resolveRedirect('https://')).toThrow()
+    expect(() => resolveRedirect('https://example.com\r\nX-Evil: 1')).toThrow()
+    const frag = resolveRedirect('https://example.com/app#section')
+    expect(buildRedirectLocation(frag, '/docs', '?a=1')).toBe('https://example.com/app/docs?a=1#section')
+    const empty = resolveRedirect('')
+    expect(buildRedirectLocation(empty, '/\\evil.com/x', '')).toBe('/evil.com/x')
+  })
 })

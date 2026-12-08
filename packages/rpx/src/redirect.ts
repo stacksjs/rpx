@@ -31,16 +31,21 @@ export interface ResolvedRedirect {
 }
 
 const DEFAULT_REDIRECT_STATUS = 301 as const
+// eslint-disable-next-line no-control-regex
+const CTL_RE = /[\x00-\x1F\x7F]/
 
 /**
  * Normalize a `redirect` config (string shorthand or object) into a
  * {@link ResolvedRedirect}. A `to` without a scheme is treated as `https://<to>`
- * (a public redirect should land on TLS), and any trailing slash is trimmed so
- * appending the request path joins cleanly.
+ * (a public redirect should land on TLS), and any trailing slash on the path is
+ * trimmed so appending the request path joins cleanly.
  */
 export function resolveRedirect(input: string | RedirectRouteConfig): ResolvedRedirect {
   const cfg = typeof input === 'string' ? { to: input } : input
   let to = (cfg.to ?? '').trim()
+  if (CTL_RE.test(to))
+    throw new Error(`Invalid control characters in redirect target ${JSON.stringify(to)}`)
+
   if (to) {
     if (to.startsWith('//')) {
       to = `https://${to.replace(/^\/+/, '')}`
@@ -52,8 +57,30 @@ export function resolveRedirect(input: string | RedirectRouteConfig): ResolvedRe
     else {
       to = `https://${to}`
     }
+
+    let parsed: URL
+    try {
+      parsed = new URL(to)
+    }
+    catch {
+      throw new Error(`Invalid redirect URL ${JSON.stringify(to)}`)
+    }
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname)
+      throw new Error(`Invalid redirect URL ${JSON.stringify(to)} (must have http:// or https:// and a hostname)`)
+
+    // Trim trailing slashes only from the path portion so `https://` is never mangled
+    // and query/fragment portions remain intact.
+    const hashIdx = to.indexOf('#')
+    const fragment = hashIdx !== -1 ? to.slice(hashIdx) : ''
+    const beforeHash = hashIdx !== -1 ? to.slice(0, hashIdx) : to
+    const qIdx = beforeHash.indexOf('?')
+    const query = qIdx !== -1 ? beforeHash.slice(qIdx) : ''
+    const basePart = qIdx !== -1 ? beforeHash.slice(0, qIdx) : beforeHash
+    const schemeEnd = basePart.indexOf('://') + 3
+    const originAndPath = basePart.slice(schemeEnd).replace(/\/+$/, '')
+    to = `${basePart.slice(0, schemeEnd)}${originAndPath}${query}${fragment}`
   }
-  to = to.replace(/\/+$/, '')
+
   return {
     to,
     status: cfg.status ?? DEFAULT_REDIRECT_STATUS,
@@ -64,24 +91,35 @@ export function resolveRedirect(input: string | RedirectRouteConfig): ResolvedRe
 /**
  * Build the `Location` value for a redirect route. With `preservePath` the
  * request `pathname` + `search` (e.g. `/a/b?x=1`) is appended cleanly to the
- * target base (merging query strings if `to` already carries one); otherwise
- * the bare target is used.
+ * target base (merging query strings and keeping `#fragment` at the end);
+ * otherwise the bare target is used.
  */
 export function buildRedirectLocation(redirect: ResolvedRedirect, pathname: string, search: string): string {
   if (!redirect.preservePath)
     return redirect.to || '/'
 
-  const safePath = redirect.to ? pathname : pathname.replace(/^\/+/, '/')
-  const qIdx = redirect.to.indexOf('?')
+  // Normalize leading slashes/backslashes so `/\evil.com` or `foo` cannot cause
+  // open redirects or hostname concatenation.
+  let safePath = pathname.replace(/^[\/\\]+/, '/')
+  if (!safePath.startsWith('/'))
+    safePath = `/${safePath}`
+
+  const hashIdx = redirect.to.indexOf('#')
+  const fragment = hashIdx !== -1 ? redirect.to.slice(hashIdx) : ''
+  const toWithoutHash = hashIdx !== -1 ? redirect.to.slice(0, hashIdx) : redirect.to
+
+  const qIdx = toWithoutHash.indexOf('?')
   if (qIdx !== -1) {
-    const baseWithoutQuery = redirect.to.slice(0, qIdx).replace(/\/+$/, '')
-    const baseQuery = redirect.to.slice(qIdx + 1)
+    const baseWithoutQuery = toWithoutHash.slice(0, qIdx).replace(/\/+$/, '')
+    const baseQuery = toWithoutHash.slice(qIdx + 1)
     const reqQuery = search.startsWith('?') ? search.slice(1) : search
     const mergedQuery = [baseQuery, reqQuery].filter(Boolean).join('&')
     const suffix = safePath === '/' ? '/' : safePath
-    return `${baseWithoutQuery}${suffix}${mergedQuery ? `?${mergedQuery}` : ''}`
+    return `${baseWithoutQuery}${suffix}${mergedQuery ? `?${mergedQuery}` : ''}${fragment}`
   }
 
   const tail = `${safePath}${search}`
-  return tail === '/' ? `${redirect.to}/` : `${redirect.to}${tail}`
+  if (!toWithoutHash)
+    return `${tail}${fragment}`
+  return tail === '/' ? `${toWithoutHash}/${fragment}` : `${toWithoutHash}${tail}${fragment}`
 }

@@ -14,20 +14,31 @@ export function isWildcardPattern(pattern: string): boolean {
 }
 
 function normalizeHostname(host: string): string {
-  const lower = host.toLowerCase()
+  const lower = host.trim().toLowerCase()
   return lower.endsWith('.') ? lower.slice(0, -1) : lower
 }
+
+/** True when a concrete request hostname has valid non-empty labels and no wildcards. */
+function isValidConcreteHostname(h: string): boolean {
+  if (!h || h.startsWith('.') || h.includes('..') || h.includes('*'))
+    return false
+  return true
+}
+
+/** Strict RFC 1035/1123 hostname syntax check for reactive ACME issuance. */
+const VALID_ACME_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/
 
 /**
  * True if `hostname` matches the wildcard `pattern` (`*.suffix`). A wildcard
  * matches one or more leading labels — `*.example.com` matches `a.example.com`
- * and `a.b.example.com`, but NOT the bare apex `example.com` or `.example.com`.
+ * and `a.b.example.com`, but NOT the bare apex `example.com`, `.example.com`,
+ * or malformed labels like `a..example.com`.
  */
 export function matchesWildcard(hostname: string, pattern: string): boolean {
   if (!isWildcardPattern(pattern))
     return false
   const h = normalizeHostname(hostname)
-  if (h.startsWith('.'))
+  if (!isValidConcreteHostname(h))
     return false
   const suffix = normalizeHostname(pattern).slice(1) // '*.example.com' → '.example.com'
   return h.length > suffix.length && h.endsWith(suffix)
@@ -40,13 +51,11 @@ export function matchesWildcard(hostname: string, pattern: string): boolean {
  */
 export function matchHost<T>(table: Map<string, T>, hostname: string): T | undefined {
   const h = normalizeHostname(hostname)
-  if (!h)
+  if (!isValidConcreteHostname(h))
     return undefined
   const exact = table.get(h)
   if (exact !== undefined)
     return exact
-  if (h.startsWith('.'))
-    return undefined
 
   // Walk dots left-to-right: first hit is guaranteed to be the longest suffix.
   let dot = h.indexOf('.', 1)
@@ -63,13 +72,15 @@ export function matchHost<T>(table: Map<string, T>, hostname: string): T | undef
 /**
  * May a plaintext hit for `hostname` start on-demand issuance?
  *
- * Only for a host the gateway routes: an exact route, or the most-specific
- * matching wildcard route. Checking only the winning wildcard avoids issuing
- * per-subdomain certs when a shadowed broader wildcard lacks a cert.
+ * Only for a valid concrete hostname the gateway routes: an exact route, or
+ * the most-specific matching wildcard route. Checking only the winning wildcard
+ * avoids issuing per-subdomain certs when a shadowed broader wildcard lacks a cert.
  */
 export function reactiveIssuanceAllowed(hostname: string, routeHosts: Set<string>, hasServerName: (name: string) => boolean): boolean {
   const h = normalizeHostname(hostname)
-  if (routeHosts.has(h) || routeHosts.has(hostname))
+  if (!isValidConcreteHostname(h) || !VALID_ACME_HOST_RE.test(h))
+    return false
+  if (routeHosts.has(h))
     return true
   let bestPattern: string | undefined
   let bestLen = -1
