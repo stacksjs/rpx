@@ -8,7 +8,6 @@
         "@stacksjs/bumpx": "^0.2.17",
         "@stacksjs/tlsx": "^0.13.19",
         "better-dx": "^0.2.15",
-        "typescript": "^7.0.2",
         "vite": "^8.0.1",
       },
     },
@@ -28,21 +27,29 @@
       },
       "dependencies": {
         "@stacksjs/clapp": "^0.2.10",
+        "@stacksjs/clarity": "^0.3.28",
         "@stacksjs/tlsx": "^0.13.19",
+        "bunfig": "^0.15.6",
         "ts-images": "^0.2.17",
       },
       "devDependencies": {
-        "bunfig": "^0.15.6",
         "mitata": "^1.0.34",
-        "typescript": "^7.0.2",
       },
+      "peerDependencies": {
+        "@zig-utils/anti-virus": ">=0.1.0",
+      },
+      "optionalPeers": [
+        "@zig-utils/anti-virus",
+      ],
     },
     "packages/vite-plugin": {
       "name": "vite-plugin-rpx",
       "version": "0.11.66",
       "dependencies": {
         "@stacksjs/rpx": "workspace:*",
-        "@stacksjs/tlsx": "^0.13.19",
+      },
+      "peerDependencies": {
+        "vite": ">=8.4.2",
       },
     },
   },
