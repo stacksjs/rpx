@@ -17,6 +17,7 @@
  *     uninspected only when `overLimit: 'allow'` is explicitly configured.
  */
 import net from 'node:net'
+import zlib from 'node:zlib'
 import { debugLog } from './utils'
 
 export const DEFAULT_SCAN_CONTENT_TYPES = [
@@ -194,10 +195,15 @@ export interface MultipartPart {
   name: string | null
   filename: string | null
   contentType: string | null
+  contentTransferEncoding: string | null
   body: Uint8Array
 }
 
 const MAX_ZAVD_REPLY_BYTES = 4096
+/** Cap parsed multipart parts to prevent part-count socket-flood DoS against zavd. */
+const MAX_MULTIPART_PARTS = 1024
+// eslint-disable-next-line no-control-regex
+const MULTIPART_HEADER_CTL_RE = /[\x00-\x08\x0B-\x1F\x7F]/
 
 export function extractMultipartBoundary(contentTypeHeader: string): string | null {
   const matches = [...contentTypeHeader.matchAll(/;\s*boundary=(?:"([^"]+)"|([^\s;]+))/gi)]
@@ -287,24 +293,44 @@ function parseMultipartPartsDetailed(rawBody: Uint8Array, boundary: string): Mul
       partEnd -= 1
 
     const partSlice = rawBody.subarray(pos, partEnd)
-    let sepIdx = indexOfBytes(partSlice, headerSepCrlf, 0)
-    let sepLen = 4
-    if (sepIdx === -1) {
-      sepIdx = indexOfBytes(partSlice, headerSepLf, 0)
+    const crlfIdx = indexOfBytes(partSlice, headerSepCrlf, 0)
+    const lfIdx = indexOfBytes(partSlice, headerSepLf, 0)
+    let sepIdx = -1
+    let sepLen = 0
+    if (crlfIdx !== -1 && (lfIdx === -1 || crlfIdx <= lfIdx)) {
+      sepIdx = crlfIdx
+      sepLen = 4
+    }
+    else if (lfIdx !== -1) {
+      sepIdx = lfIdx
       sepLen = 2
     }
 
     if (sepIdx !== -1) {
+      if (parts.length >= MAX_MULTIPART_PARTS) {
+        skippedPart = true
+        break
+      }
       const headerText = decoder.decode(partSlice.subarray(0, sepIdx))
       const body = partSlice.subarray(sepIdx + sepLen)
       let name: string | null = null
       let filename: string | null = null
       let contentType: string | null = null
+      let contentTransferEncoding: string | null = null
+      let malformedHeaders = false
 
       for (const line of headerText.split(/\r?\n/)) {
-        const colon = line.indexOf(':')
-        if (colon === -1)
+        if (line.length === 0)
           continue
+        if (MULTIPART_HEADER_CTL_RE.test(line)) {
+          malformedHeaders = true
+          break
+        }
+        const colon = line.indexOf(':')
+        if (colon <= 0) {
+          malformedHeaders = true
+          break
+        }
         const key = line.slice(0, colon).trim().toLowerCase()
         const val = line.slice(colon + 1).trim()
         if (key === 'content-disposition') {
@@ -315,8 +341,13 @@ function parseMultipartPartsDetailed(rawBody: Uint8Array, boundary: string): Mul
         else if (key === 'content-type') {
           contentType = val
         }
+        else if (key === 'content-transfer-encoding') {
+          contentTransferEncoding = val.toLowerCase()
+        }
       }
-      parts.push({ name, filename, contentType, body })
+      if (malformedHeaders)
+        skippedPart = true
+      parts.push({ name, filename, contentType, contentTransferEncoding, body })
     }
     else {
       skippedPart = true
@@ -465,32 +496,73 @@ export function createZavdSocketScanner(target: {
     })
 
     // Send `zINSTREAM\0` command header.
-    await new Promise<void>((resolve, reject) => {
-      socket.write(Buffer.from('zINSTREAM\0', 'utf8'), err => (err ? reject(err) : resolve()))
-    })
+    try {
+      await new Promise<void>((resolve, reject) => {
+        socket.write(Buffer.from('zINSTREAM\0', 'utf8'), err => (err ? reject(err) : resolve()))
+      })
+    }
+    catch (err) {
+      clearDeadline()
+      socket.destroy()
+      throw err
+    }
 
     const writeChunk = async (chunk: Uint8Array): Promise<void> => {
+      // If zavd already emitted an early verdict (e.g. FOUND mid-stream) and
+      // closed the socket, stop writing so `end()` returns that verdict instead
+      // of failing with EPIPE (which would bypass blocking in fail-open mode).
+      if (replyReady || finished)
+        return
       if (socketError)
         throw socketError
       for (let off = 0; off < chunk.byteLength; off += ZINSTREAM_CHUNK_SIZE) {
+        if (replyReady || finished)
+          return
         const slice = chunk.subarray(off, Math.min(off + ZINSTREAM_CHUNK_SIZE, chunk.byteLength))
         const frame = Buffer.allocUnsafe(4 + slice.byteLength)
         frame.writeUInt32BE(slice.byteLength, 0)
         frame.set(slice, 4)
-        await new Promise<void>((resolve, reject) => {
-          socket.write(frame, err => (err ? reject(err) : resolve()))
-        })
+        try {
+          await new Promise<void>((resolve, reject) => {
+            socket.write(frame, err => (err ? reject(err) : resolve()))
+          })
+        }
+        catch (err) {
+          if (replyReady || replyChunks.length > 0)
+            return
+          throw err
+        }
       }
     }
 
     const end = async (): Promise<ScanVerdict> => {
+      if (replyReady && replyChunks.length > 0) {
+        clearDeadline()
+        socket.destroy()
+        return parseInstreamReply(Buffer.concat(replyChunks).toString('utf8'))
+      }
       if (socketError)
         throw socketError
       if (!replyReady && !finished) {
         const zero = Buffer.alloc(4, 0)
-        await new Promise<void>((resolve, reject) => {
-          socket.write(zero, err => (err ? reject(err) : resolve()))
-        })
+        try {
+          await new Promise<void>((resolve, reject) => {
+            socket.write(zero, err => (err ? reject(err) : resolve()))
+          })
+        }
+        catch (err) {
+          if (replyReady && replyChunks.length > 0) {
+            clearDeadline()
+            socket.destroy()
+            return parseInstreamReply(Buffer.concat(replyChunks).toString('utf8'))
+          }
+          throw err
+        }
+      }
+      if (replyReady && replyChunks.length > 0) {
+        clearDeadline()
+        socket.destroy()
+        return parseInstreamReply(Buffer.concat(replyChunks).toString('utf8'))
       }
       if (socketError)
         throw socketError
@@ -724,17 +796,90 @@ async function safeAbortSession(session: StreamingScanSession | null): Promise<v
  * Returns either `{ action: 'pass', body, buffered }` (with unmodified bytes
  * ready to forward byte-identically) or `{ action: 'reject', response }` (403/413/503).
  */
+function unsupportedEncodingResponse(): Response {
+  return new Response(
+    JSON.stringify({
+      error: 'unsupported_content_encoding',
+      message: 'Compressed upload Content-Encoding cannot be inspected on this route',
+    }),
+    {
+      status: 415,
+      headers: { 'content-type': 'application/json; charset=utf-8' },
+    },
+  )
+}
+
+/**
+ * Decompress a single `Content-Encoding` layer bounded by `maxBytes` so a
+ * compressed upload cannot bypass scanning or trigger a zip-bomb OOM.
+ */
+function decompressBounded(raw: Uint8Array, encoding: string, maxBytes: number): Uint8Array | 'over-limit' | 'unsupported' {
+  const enc = encoding.trim().toLowerCase()
+  if (!enc || enc === 'identity')
+    return raw
+  if (enc !== 'gzip' && enc !== 'x-gzip' && enc !== 'deflate' && enc !== 'br')
+    return 'unsupported'
+
+  try {
+    let out: Buffer
+    if (enc === 'gzip' || enc === 'x-gzip')
+      out = zlib.gunzipSync(raw, { maxOutputLength: maxBytes })
+    else if (enc === 'deflate')
+      out = zlib.inflateSync(raw, { maxOutputLength: maxBytes })
+    else
+      out = zlib.brotliDecompressSync(raw, { maxOutputLength: maxBytes })
+    return new Uint8Array(out.buffer, out.byteOffset, out.byteLength)
+  }
+  catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code
+    if (code === 'ERR_BUFFER_TOO_LARGE' || code === 'Z_BUF_ERROR')
+      return 'over-limit'
+    throw err
+  }
+}
+
+function decodeContentEncodingLayers(raw: Uint8Array, header: string, maxBytes: number): Uint8Array | 'over-limit' | 'unsupported' {
+  const layers = header.split(',').map(s => s.trim().toLowerCase()).filter(s => s && s !== 'identity')
+  if (layers.length === 0)
+    return raw
+  if (layers.length > 3)
+    return 'unsupported'
+  // RFC 9110 §8.4: Content-Encoding lists codings in the order applied; undo in reverse.
+  let current = raw
+  for (let i = layers.length - 1; i >= 0; i--) {
+    const next = decompressBounded(current, layers[i]!, maxBytes)
+    if (typeof next === 'string')
+      return next
+    current = next
+  }
+  return current
+}
+
+function decodeBase64PartBounded(partBody: Uint8Array, maxBytes: number): Uint8Array | null {
+  // Base64 expands 3 bytes into 4 chars; reject inputs whose decoded size would exceed maxBytes.
+  const b64 = Buffer.from(partBody.buffer, partBody.byteOffset, partBody.byteLength).toString('ascii').replace(/\s+/g, '')
+  if (!b64 || !/^[A-Za-z0-9+/]*={0,2}$/.test(b64))
+    return null
+  if (Math.ceil(b64.length * 3 / 4) > maxBytes)
+    return null
+  const decoded = Buffer.from(b64, 'base64')
+  return new Uint8Array(decoded.buffer, decoded.byteOffset, decoded.byteLength)
+}
+
 export async function scanRequestBody(
   req: Request,
   opts: ResolvedScanOptions | undefined,
   verbose = false,
 ): Promise<ScanRequestOutcome> {
-  if (!opts || req.body == null || req.method === 'GET' || req.method === 'HEAD')
+  if (!opts || req.body == null)
     return { action: 'pass', body: req.body }
 
   const contentType = req.headers.get('content-type')
   if (!shouldInspectContentType(contentType, opts.contentTypes))
     return { action: 'pass', body: req.body }
+
+  const contentEncoding = req.headers.get('content-encoding')?.trim() ?? ''
+  const hasContentEncoding = contentEncoding.length > 0 && contentEncoding.toLowerCase() !== 'identity'
 
   // Fast-path declared Content-Length over limit ONLY for reject mode; for
   // `overLimit: 'allow'` we must verify actual streamed bytes exceed `maxBytes`
@@ -773,11 +918,12 @@ export async function scanRequestBody(
   const chunks: Uint8Array[] = []
   let totalBytes = 0
   let readerDone = false
+  let rawBodyRef: Uint8Array | null = null
 
-  // For non-multipart bodies with a streaming scanner, tee chunks into the
-  // scanner as they arrive while buffering up to maxBytes for forwarding.
+  // For non-multipart, uncompressed bodies with a streaming scanner, tee chunks
+  // into the scanner as they arrive while buffering up to maxBytes for forwarding.
   let streamSession: StreamingScanSession | null = null
-  if (!boundary && scanner.openStream) {
+  if (!boundary && !hasContentEncoding && scanner.openStream) {
     try {
       streamSession = await scanner.openStream()
     }
@@ -824,40 +970,71 @@ export async function scanRequestBody(
     }
 
     const rawBody = concatChunks(chunks, totalBytes)
+    // Release chunk references immediately so we don't pin 2x body RAM during scanning.
+    chunks.length = 0
+    rawBodyRef = rawBody
     metrics.scanned++
     metrics.bytesScanned += rawBody.byteLength
 
+    let bodyToScan = rawBody
+    if (hasContentEncoding) {
+      const decoded = decodeContentEncodingLayers(rawBody, contentEncoding, opts.maxBytes)
+      if (decoded === 'over-limit') {
+        metrics.overLimit++
+        if (opts.overLimit === 'reject')
+          return { action: 'reject', response: overLimitResponse(opts.maxBytes) }
+        metrics.bypassed++
+        return { action: 'pass', body: bytesToStream(rawBody), buffered: rawBody }
+      }
+      if (decoded === 'unsupported') {
+        metrics.errors++
+        if (opts.failMode === 'fail-closed')
+          return { action: 'reject', response: unsupportedEncodingResponse() }
+        metrics.bypassed++
+        return { action: 'pass', body: bytesToStream(rawBody), buffered: rawBody }
+      }
+      bodyToScan = decoded
+    }
+
     if (boundary) {
-      const parsed = parseMultipartPartsDetailed(rawBody, boundary)
+      const parsed = parseMultipartPartsDetailed(bodyToScan, boundary)
       let hadError = false
       if (parsed.parts.length > 0) {
         for (const part of parsed.parts) {
-          const verdict = await scanner.scanBuffer(part.body)
-          if (verdict.verdict === 'infected') {
-            metrics.refused++
-            const enriched: ScanVerdict = {
-              verdict: 'infected',
-              signature: verdict.signature,
-              field: part.name,
-              filename: part.filename,
-            }
-            debugLog('scan', `Blocked infected multipart field=${part.name ?? '(unnamed)'} sig=${verdict.signature ?? 'unknown'}`, verbose)
-            return { action: 'reject', response: infectedResponse(enriched) }
+          const candidates: Uint8Array[] = [part.body]
+          if (part.contentTransferEncoding === 'base64') {
+            const decodedPart = decodeBase64PartBounded(part.body, opts.maxBytes)
+            if (decodedPart)
+              candidates.push(decodedPart)
           }
-          if (verdict.verdict === 'error' || verdict.verdict === 'limited') {
-            metrics.errors++
-            hadError = true
-            debugLog('scan', `Scanner returned ${verdict.verdict} on multipart part: ${verdict.signature ?? ''}`, verbose)
-            if (opts.failMode === 'fail-closed')
-              return { action: 'reject', response: scannerUnavailableResponse() }
+          for (const candidate of candidates) {
+            const verdict = await scanner.scanBuffer(candidate)
+            if (verdict.verdict === 'infected') {
+              metrics.refused++
+              const enriched: ScanVerdict = {
+                verdict: 'infected',
+                signature: verdict.signature,
+                field: part.name,
+                filename: part.filename,
+              }
+              debugLog('scan', `Blocked infected multipart field=${part.name ?? '(unnamed)'} sig=${verdict.signature ?? 'unknown'}`, verbose)
+              return { action: 'reject', response: infectedResponse(enriched) }
+            }
+            if (verdict.verdict === 'error' || verdict.verdict === 'limited') {
+              metrics.errors++
+              hadError = true
+              debugLog('scan', `Scanner returned ${verdict.verdict} on multipart part: ${verdict.signature ?? ''}`, verbose)
+              if (opts.failMode === 'fail-closed')
+                return { action: 'reject', response: scannerUnavailableResponse() }
+            }
           }
         }
       }
-      // If multipart parsing had no parts, skipped a headerless part, or lacked
-      // a clean closing delimiter, scan the entire raw wire body so nothing can
-      // bypass inspection via malformed boundaries.
+      // If multipart parsing had no parts, skipped a headerless/malformed/excess
+      // part, or lacked a clean closing delimiter, scan the entire wire body so
+      // nothing can bypass inspection via malformed boundaries.
       if (parsed.parts.length === 0 || !parsed.complete) {
-        const rawVerdict = await scanner.scanBuffer(rawBody)
+        const rawVerdict = await scanner.scanBuffer(bodyToScan)
         if (rawVerdict.verdict === 'infected') {
           metrics.refused++
           return { action: 'reject', response: infectedResponse(rawVerdict) }
@@ -879,7 +1056,7 @@ export async function scanRequestBody(
 
     const verdict = streamSession
       ? await streamSession.end()
-      : await scanner.scanBuffer(rawBody)
+      : await scanner.scanBuffer(bodyToScan)
 
     if (verdict.verdict === 'infected') {
       metrics.refused++
@@ -907,7 +1084,7 @@ export async function scanRequestBody(
       metrics.bypassed++
       if (!readerDone)
         return { action: 'pass', body: prependChunksToStream(chunks, reader) }
-      const partial = concatChunks(chunks, totalBytes)
+      const partial = rawBodyRef ?? concatChunks(chunks, totalBytes)
       return { action: 'pass', body: bytesToStream(partial), buffered: partial }
     }
     if (!readerDone)

@@ -489,4 +489,58 @@ describe('per-route request body scanning (Guardian P8.20)', () => {
     const body = await res!.text()
     expect(body).not.toContain('secret-internal-zavd.sock')
   })
+
+  it('blocks LF/CRLF multipart header-separator differential smuggling', async () => {
+    const boundary = '----LfCrlfSmuggle'
+    const payload = `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="evil.bin"\n\n${EICAR}\r\n\r\nclean-tail\r\n--${boundary}--\r\n`
+    const handler = createProxyFetchHandler(() => ({
+      sourceHost: upstreamHost,
+      scan: resolveScan({ scanner: createEicarScanner() }),
+    }))
+    const res = await handler(new Request('https://upload.localhost/upload', {
+      method: 'POST',
+      headers: {
+        'host': 'upload.localhost',
+        'content-type': `multipart/form-data; boundary=${boundary}`,
+      },
+      body: payload,
+    }))
+    expect(res!.status).toBe(403)
+    expect(upstreamHits.length).toBe(0)
+  })
+
+  it('decompresses Content-Encoding: gzip and decodes base64 multipart parts before scanning', async () => {
+    const zlib = await import('node:zlib')
+    const gzEicar = zlib.gzipSync(Buffer.from(EICAR, 'utf8'))
+    const handler = createProxyFetchHandler(() => ({
+      sourceHost: upstreamHost,
+      scan: resolveScan({ scanner: createEicarScanner() }),
+    }))
+
+    const gzRes = await handler(new Request('https://upload.localhost/bin', {
+      method: 'POST',
+      headers: {
+        'host': 'upload.localhost',
+        'content-type': 'application/octet-stream',
+        'content-encoding': 'gzip',
+      },
+      body: gzEicar,
+    }))
+    expect(gzRes!.status).toBe(403)
+    expect(upstreamHits.length).toBe(0)
+
+    const boundary = '----B64Part'
+    const b64Eicar = Buffer.from(EICAR, 'utf8').toString('base64')
+    const mpBody = `--${boundary}\r\nContent-Disposition: form-data; name="f"; filename="a.bin"\r\nContent-Transfer-Encoding: base64\r\n\r\n${b64Eicar}\r\n--${boundary}--\r\n`
+    const b64Res = await handler(new Request('https://upload.localhost/upload', {
+      method: 'POST',
+      headers: {
+        'host': 'upload.localhost',
+        'content-type': `multipart/form-data; boundary=${boundary}`,
+      },
+      body: mpBody,
+    }))
+    expect(b64Res!.status).toBe(403)
+    expect(upstreamHits.length).toBe(0)
+  })
 })
