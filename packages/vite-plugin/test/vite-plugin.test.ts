@@ -58,8 +58,8 @@ describe('vite-plugin-rpx', () => {
     expect(plugin.name).toBe('vite-plugin-rpx')
     expect(plugin.enforce).toBe('pre')
     expect(plugin.apply).toBe('serve')
+    expect(typeof plugin.config).toBe('function')
     expect(typeof plugin.configureServer).toBe('function')
-    expect(typeof plugin.configResolved).toBe('function')
     expect(typeof plugin.closeBundle).toBe('function')
   })
 
@@ -143,10 +143,11 @@ describe('vite-plugin-rpx', () => {
 
   it('respects enableHmr in both SimplifiedVitePlugin and legacy VitePluginRpx', () => {
     const simplified = SimplifiedVitePlugin({ enableHmr: false })
-    const cfg1 = { command: 'serve', server: { hmr: true as boolean | Record<string, unknown> } }
-    ;(simplified.configResolved as (c: any) => void)(cfg1)
-    expect(typeof cfg1.server.hmr).toBe('object')
-    expect((cfg1.server.hmr as { port: number }).port).toBeGreaterThanOrEqual(20000)
+    const configResult = (simplified.config as (c: any, env: any) => any)({ server: {} }, { command: 'serve' })
+    expect(configResult).toEqual({ server: { hmr: false } })
+
+    const simplifiedKeepHmr = SimplifiedVitePlugin({ enableHmr: true })
+    expect((simplifiedKeepHmr.config as (c: any, env: any) => any)({ server: {} }, { command: 'serve' })).toBeUndefined()
 
     const legacyKeepHmr = VitePluginRpx({ domain: 'hmr.localhost', enableHmr: true })
     const cfg2 = { command: 'serve', server: { hmr: true as boolean | Record<string, unknown> } }

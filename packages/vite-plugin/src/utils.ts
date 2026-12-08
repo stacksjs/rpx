@@ -36,15 +36,16 @@ export function buildConfig(options: VitePluginRpxOptions, serverUrl?: string): 
   const from = serverUrl || 'localhost:5173'
   const to = options.domain || 'rpx.localhost'
 
+  const resolvedHttps = options.https === true
+    ? httpsConfig({ ...options, to })
+    : (options.https && typeof options.https === 'object')
+        ? httpsConfig({ ...options, to, https: options.https })
+        : false
+
   return {
     from,
     to,
-    https: options.https === true
-      ? httpsConfig({
-          ...options,
-          to,
-        })
-      : options.https || false,
+    https: resolvedHttps,
     cleanup: options.cleanup ?? { hosts: true, certs: false },
     cleanUrls: options.cleanUrls ?? false,
     changeOrigin: options.changeOrigin ?? false,

@@ -75,6 +75,19 @@ export function VitePluginRpx(options: VitePluginRpxOptions): Plugin {
   let cleanupPromise: Promise<void> | null = null
   let serverInstance: ViteDevServer | undefined
   let isShuttingDown = false
+  let sigintListener: (() => void) | null = null
+  let sigtermListener: (() => void) | null = null
+
+  const detachSignalListeners = () => {
+    if (sigintListener) {
+      process.removeListener('SIGINT', sigintListener)
+      sigintListener = null
+    }
+    if (sigtermListener) {
+      process.removeListener('SIGTERM', sigtermListener)
+      sigtermListener = null
+    }
+  }
 
   const debug = (...args: unknown[]) => {
     if (verbose && originalConsole)
@@ -115,6 +128,7 @@ export function VitePluginRpx(options: VitePluginRpxOptions): Plugin {
   }
 
   const handleSignal = async (signal: string) => {
+    detachSignalListeners()
     debug(`Received ${signal}, initiating cleanup...`)
 
     try {
@@ -166,24 +180,27 @@ export function VitePluginRpx(options: VitePluginRpxOptions): Plugin {
         if (!hasSudoAccess) {
           const origLog = console.log
           console.log = () => { }
+          let gotSudoAccess = false
+          try {
+            process.stdout.write('\nSudo access required for proxy setup.\n')
 
-          process.stdout.write('\nSudo access required for proxy setup.\n')
+            gotSudoAccess = await new Promise<boolean>((resolve) => {
+              const sudo = spawn('sudo', ['true'], {
+                stdio: 'inherit',
+              })
 
-          const gotSudoAccess = await new Promise<boolean>((resolve) => {
-            const sudo = spawn('sudo', ['true'], {
-              stdio: 'inherit',
+              sudo.once('error', () => {
+                resolve(false)
+              })
+
+              sudo.once('exit', (code) => {
+                resolve(code === 0)
+              })
             })
-
-            sudo.once('error', () => {
-              resolve(false)
-            })
-
-            sudo.once('exit', (code) => {
-              resolve(code === 0)
-            })
-          })
-
-          console.log = origLog
+          }
+          finally {
+            console.log = origLog
+          }
 
           if (!gotSudoAccess) {
             throw new Error('Failed to get sudo access. Please try again.')
@@ -203,9 +220,11 @@ export function VitePluginRpx(options: VitePluginRpxOptions): Plugin {
         && process.listeners('SIGTERM').length > 0
 
       if (!registeredEvents) {
-        // Register signal handlers only if rpx hasn't registered them already
-        process.once('SIGINT', () => handleSignal('SIGINT').catch(console.error))
-        process.once('SIGTERM', () => handleSignal('SIGTERM').catch(console.error))
+        detachSignalListeners()
+        sigintListener = () => { void handleSignal('SIGINT').catch(console.error) }
+        sigtermListener = () => { void handleSignal('SIGTERM').catch(console.error) }
+        process.once('SIGINT', sigintListener)
+        process.once('SIGTERM', sigtermListener)
       }
 
       const colorUrl = (url: string) => colors.cyan(url.replace(/:(\d+)\//, (_, port) => `:${colors.bold(port)}/`))
@@ -281,12 +300,13 @@ export function VitePluginRpx(options: VitePluginRpxOptions): Plugin {
 
       // Wait for the server to be ready before starting the proxy
       if (serverInstance.httpServer) {
-        serverInstance.httpServer.once('listening', () => {
-          startProxy().catch(console.error)
-        })
-
         if (serverInstance.httpServer.listening) {
           await startProxy()
+        }
+        else {
+          serverInstance.httpServer.once('listening', () => {
+            startProxy().catch(console.error)
+          })
         }
       }
     },

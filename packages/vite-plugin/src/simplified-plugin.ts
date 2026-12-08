@@ -47,14 +47,19 @@ export function SimplifiedVitePlugin(options: SimplifiedPluginOptions = {}): Plu
   const cleanupFn = _deps?.cleanup ?? defaultCleanup
 
   let activeDomains: string[] | null = null
-  let proxyUrl: string | undefined
+  let proxyUrl: string = options.domain || 'rpx.localhost'
+  let closed = false
+  let startInFlight: Promise<void> | null = null
   let cleanupInFlight: Promise<void> | null = null
 
   const runCleanup = async (): Promise<void> => {
-    if (!activeDomains?.length)
-      return
     if (cleanupInFlight)
       return cleanupInFlight
+    // Wait for any in-flight startup to settle so a Bun listener created mid-close is torn down too.
+    if (startInFlight)
+      await startInFlight.catch(() => {})
+    if (!activeDomains?.length)
+      return
 
     const domainsToClean = activeDomains
     activeDomains = null
@@ -75,16 +80,17 @@ export function SimplifiedVitePlugin(options: SimplifiedPluginOptions = {}): Plu
     enforce: 'pre',
     apply: 'serve',
 
-    configResolved(config) {
-      if (config.command === 'build')
+    config(userConfig, { command }) {
+      if (command === 'build' || !enabled)
         return
-
-      // Prevent HMR port conflicts when HMR is not explicitly opted into
-      if (!options.enableHmr && config.server) {
-        if (config.server.hmr === true) {
-          config.server.hmr = {
-            port: 20000 + Math.floor(Math.random() * 10000),
-          }
+      // In Vite 5–8, `server.hmr` defaults to `undefined` (enabled). Disable HMR
+      // cleanly via the `config` hook (rather than mutating read-only `configResolved`
+      // or picking a random plain-WS port that breaks HTTPS) when `enableHmr` is off.
+      if (!options.enableHmr && userConfig.server?.hmr !== false) {
+        return {
+          server: {
+            hmr: false,
+          },
         }
       }
     },
@@ -93,6 +99,7 @@ export function SimplifiedVitePlugin(options: SimplifiedPluginOptions = {}): Plu
       if (!enabled)
         return
 
+      closed = false
       const colorUrl = (url: string) => colors.cyan(url.replace(/:(\d+)\//, (_, port) => `:${colors.bold(port)}/`))
       const originalPrintUrls = viteServer.printUrls
 
@@ -104,23 +111,42 @@ export function SimplifiedVitePlugin(options: SimplifiedPluginOptions = {}): Plu
 
         if (proxyUrl) {
           const protocol = options.https ? 'https' : 'http'
-          console.log(`  ${colors.green('➜')}  ${colors.bold('Proxied URL')}: ${colorUrl(`${protocol}://${proxyUrl}/`)}`)
+          const rawBase = viteServer.config?.base || '/'
+          const basePath = rawBase.startsWith('/') ? rawBase : `/${rawBase}`
+          console.log(`  ${colors.green('➜')}  ${colors.bold('Proxied URL')}: ${colorUrl(`${protocol}://${proxyUrl}${basePath}`)}`)
         }
       }
 
       const startProxy = async () => {
-        const serverUrl = resolveBoundTarget(viteServer)
-        const proxyConfig = buildConfig(options, serverUrl)
-        activeDomains = [proxyConfig.to]
-        proxyUrl = proxyConfig.to
-        await startProxiesFn({
-          ...proxyConfig,
-          vitePluginUsage: true,
-        })
+        if (closed)
+          return
+        const run = (async () => {
+          const serverUrl = resolveBoundTarget(viteServer)
+          const proxyConfig = buildConfig(options, serverUrl)
+          proxyUrl = proxyConfig.to
+          if (closed)
+            return
+          activeDomains = [proxyConfig.to]
+          await startProxiesFn({
+            ...proxyConfig,
+            vitePluginUsage: true,
+          })
+        })()
+        startInFlight = run
+        try {
+          await run
+        }
+        finally {
+          if (startInFlight === run)
+            startInFlight = null
+        }
+        if (closed)
+          await runCleanup()
       }
 
       if (viteServer.httpServer) {
         viteServer.httpServer.once('close', () => {
+          closed = true
           void runCleanup().catch(err => console.error('[vite-plugin-rpx] cleanup failed:', err))
         })
 
@@ -139,6 +165,7 @@ export function SimplifiedVitePlugin(options: SimplifiedPluginOptions = {}): Plu
     },
 
     async closeBundle() {
+      closed = true
       await runCleanup()
     },
   }

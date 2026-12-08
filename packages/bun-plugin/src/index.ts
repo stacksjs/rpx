@@ -37,10 +37,20 @@ export interface RpxServeHandle<TServer extends { port?: number, stop: (closeAct
  * Detects the actual bound port (including ephemeral `port: 0`), preserves any
  * custom `TlsConfig`, and tears down both the Bun server and rpx on `stop()`.
  */
-export async function serveWithRpx(
-  serveOptions: Parameters<typeof Bun.serve>[0],
+function resolveUpstreamTarget(server: { hostname?: string, port?: number }, serveOptions: Record<string, unknown>): string {
+  const rawHost = server.hostname
+  const host = rawHost && rawHost !== '0.0.0.0' && rawHost !== '::' && rawHost !== '[::]'
+    ? (rawHost.includes(':') && !rawHost.startsWith('[') ? `[${rawHost}]` : rawHost)
+    : 'localhost'
+  const port = server.port
+  const hasTls = Boolean(serveOptions && 'tls' in serveOptions && serveOptions.tls)
+  return hasTls ? `https://${host}:${port}` : `${host}:${port}`
+}
+
+export async function serveWithRpx<TWebSocket = undefined>(
+  serveOptions: Parameters<typeof Bun.serve<TWebSocket>>[0],
   rpxOptions: RpxPluginOptions = {},
-): Promise<RpxServeHandle> {
+): Promise<RpxServeHandle<ReturnType<typeof Bun.serve<TWebSocket>>>> {
   const {
     enabled = true,
     domain: userDomain,
@@ -59,33 +69,41 @@ export async function serveWithRpx(
   const domain = await resolveDefaultDomain(userDomain)
 
   if (enabled && typeof server.port === 'number' && server.port > 0) {
-    await startProxiesFn({
-      from: `localhost:${server.port}`,
-      to: domain,
-      https: resolvePluginHttps(https, domain),
-      cleanup: cleanupOpts,
-      cleanUrls,
-      changeOrigin,
-      verbose,
-      vitePluginUsage: true,
-    })
-  }
-
-  let stopped = false
-  const stop = async (closeActiveConnections = true): Promise<void> => {
-    if (stopped)
-      return
-    stopped = true
-    server.stop(closeActiveConnections)
-    if (enabled) {
-      await cleanupFn({
-        domains: [domain],
-        hosts: typeof cleanupOpts === 'boolean' ? cleanupOpts : cleanupOpts?.hosts,
-        certs: typeof cleanupOpts === 'boolean' ? cleanupOpts : cleanupOpts?.certs,
+    try {
+      await startProxiesFn({
+        from: resolveUpstreamTarget(server, serveOptions as unknown as Record<string, unknown>),
+        to: domain,
+        https: resolvePluginHttps(https, domain),
+        cleanup: cleanupOpts,
+        cleanUrls,
+        changeOrigin,
         verbose,
         vitePluginUsage: true,
       })
     }
+    catch (err) {
+      await Promise.resolve(server.stop(true)).catch(() => {})
+      throw err
+    }
+  }
+
+  let stopPromise: Promise<void> | null = null
+  const stop = (closeActiveConnections = true): Promise<void> => {
+    if (stopPromise)
+      return stopPromise
+    stopPromise = (async () => {
+      await Promise.resolve(server.stop(closeActiveConnections))
+      if (enabled) {
+        await cleanupFn({
+          domains: [domain],
+          hosts: typeof cleanupOpts === 'boolean' ? cleanupOpts : cleanupOpts?.hosts,
+          certs: typeof cleanupOpts === 'boolean' ? cleanupOpts : cleanupOpts?.certs,
+          verbose,
+          vitePluginUsage: true,
+        })
+      }
+    })()
+    return stopPromise
   }
 
   return { server, domain, stop }
@@ -124,6 +142,13 @@ function RpxBunPlugin(options: RpxPluginOptions = {}): BunPlugin {
   let isProxyStarted = false
   let isCleaningUp = false
   let cleanupPromise: Promise<void> | null = null
+  let registeredListeners: Array<{ event: 'SIGINT' | 'SIGTERM' | 'beforeExit', handler: () => void }> = []
+
+  const detachListeners = () => {
+    for (const { event, handler } of registeredListeners)
+      process.removeListener(event, handler)
+    registeredListeners = []
+  }
 
   const debug = (...args: unknown[]) => {
     if (verbose)
@@ -131,6 +156,7 @@ function RpxBunPlugin(options: RpxPluginOptions = {}): BunPlugin {
   }
 
   const exitHandler = async () => {
+    detachListeners()
     if (!domain || !isProxyStarted || isCleaningUp) {
       debug('Skipping cleanup - proxy not started or already cleaning')
       return cleanupPromise ?? undefined
@@ -247,7 +273,7 @@ function RpxBunPlugin(options: RpxPluginOptions = {}): BunPlugin {
       if (typeof buildWithServe.serve === 'function') {
         const originalServe = buildWithServe.serve
         buildWithServe.serve = (serveOpts?) => {
-          const server = originalServe(serveOpts)
+          const server = originalServe.call(buildWithServe, serveOpts)
           const originalStart = server.start
 
           server.start = async (...args) => {
@@ -268,10 +294,28 @@ function RpxBunPlugin(options: RpxPluginOptions = {}): BunPlugin {
         await startRpx(serverPort)
       }
 
-      // Register async cleanup on SIGINT/SIGTERM/beforeExit only (never an async 'exit' listener).
-      process.once('SIGINT', () => { void exitHandler() })
-      process.once('SIGTERM', () => { void exitHandler() })
-      process.once('beforeExit', () => { void exitHandler() })
+      // Register deduplicated async cleanup on SIGINT/SIGTERM/beforeExit.
+      // After cleanup completes on SIGINT/SIGTERM, re-raise the signal if no
+      // other handler remains so Ctrl+C does not hang the process.
+      detachListeners()
+      const makeSignalHandler = (sig: 'SIGINT' | 'SIGTERM') => () => {
+        void exitHandler().finally(() => {
+          const isTest = process.env.NODE_ENV === 'test' || process.env.BUN_ENV === 'test' || Boolean(_deps)
+          if (!isTest && process.listenerCount(sig) === 0)
+            process.kill(process.pid, sig)
+        })
+      }
+      const onSigint = makeSignalHandler('SIGINT')
+      const onSigterm = makeSignalHandler('SIGTERM')
+      const onBeforeExit = () => { void exitHandler() }
+      process.once('SIGINT', onSigint)
+      process.once('SIGTERM', onSigterm)
+      process.once('beforeExit', onBeforeExit)
+      registeredListeners = [
+        { event: 'SIGINT', handler: onSigint },
+        { event: 'SIGTERM', handler: onSigterm },
+        { event: 'beforeExit', handler: onBeforeExit },
+      ]
     },
   }
 }

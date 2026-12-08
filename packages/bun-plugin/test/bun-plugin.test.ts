@@ -93,7 +93,7 @@ describe('bun-plugin-rpx', () => {
       expect(handle.server.port!).toBeGreaterThan(0)
       expect(startProxiesMock).toHaveBeenCalledTimes(1)
       expect(startedWith[0]).toMatchObject({
-        from: `localhost:${handle.server.port}`,
+        from: `127.0.0.1:${handle.server.port}`,
         to: 'bun-app.localhost',
         cleanUrls: true,
         vitePluginUsage: true,
