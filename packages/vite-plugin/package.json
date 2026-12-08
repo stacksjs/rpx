@@ -51,6 +51,6 @@
     "@stacksjs/rpx": "workspace:*"
   },
   "peerDependencies": {
-    "vite": ">=5.0.0"
+    "vite": ">=8.4.2"
   }
 }
