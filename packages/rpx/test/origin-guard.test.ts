@@ -102,4 +102,20 @@ describe('createOriginGuard', () => {
     expect(guard(req('https://[::1]/', { host: '[::1]:443' }))?.status).toBe(403)
     expect(guard(req('https://[::1]/', { host: '[::1]:443', 'x-origin-verify': SECRET }))).toBeUndefined()
   })
+
+  it('enforces segment boundaries on exemptPaths and exposes header name', () => {
+    const guard = createOriginGuard({
+      header: 'X-Origin-Verify',
+      value: SECRET,
+      hosts: ['stacksjs.com'],
+      exemptPaths: ['/health', '/.well-known/acme-challenge'],
+    })
+    expect(guard.header).toBe('x-origin-verify')
+    expect(guard(req('https://stacksjs.com/health', { host: 'stacksjs.com' }))).toBeUndefined()
+    expect(guard(req('https://stacksjs.com/health/live', { host: 'stacksjs.com' }))).toBeUndefined()
+    // Must NOT exempt sibling prefixes like /health-admin
+    expect(guard(req('https://stacksjs.com/health-admin', { host: 'stacksjs.com' }))?.status).toBe(403)
+    // ACME without trailing slash still enforces GET/HEAD + single token
+    expect(guard(new Request('http://stacksjs.com/.well-known/acme-challenge/tok', { method: 'POST', headers: { host: 'stacksjs.com' } }))?.status).toBe(403)
+  })
 })

@@ -112,6 +112,13 @@ describe('enforceBasicAuth', () => {
     const res = enforceBasicAuth(req('https://d.test/'), '/', evil)
     expect(res?.headers.get('www-authenticate')).toBe('Basic realm="abc", charset="UTF-8"')
   })
+
+  it('strips non-Latin1 characters from realm instead of throwing TypeError', () => {
+    const unicode = resolveAuth({ username: 'u', password: 'p', realm: 'Admin 🔒 Zone' })!
+    const res = enforceBasicAuth(req('https://d.test/'), '/', unicode)
+    expect(res?.status).toBe(401)
+    expect(res?.headers.get('www-authenticate')).toBe('Basic realm="Admin  Zone", charset="UTF-8"')
+  })
 })
 
 describe('htpasswd verification', () => {

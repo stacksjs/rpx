@@ -30,9 +30,10 @@ function hmacDigest(value: string): Buffer {
   return createHmac('sha256', HMAC_KEY).update(value, 'utf8').digest()
 }
 
-/** Lowercase, trim, and strip trailing dots so `Host: example.com.` ≡ `example.com`. */
+/** Lowercase, trim, and strip a single trailing FQDN dot so `example.com.` ≡ `example.com`. */
 function normalizeHost(host: string): string {
-  return host.trim().toLowerCase().replace(/\.+$/, '')
+  const lower = host.trim().toLowerCase()
+  return lower.endsWith('.') ? lower.slice(0, -1) : lower
 }
 
 /**
@@ -40,8 +41,9 @@ function normalizeHost(host: string): string {
  * with no slashes, dots, or percent-encoding.
  */
 const ACME_CHALLENGE_PREFIX = '/.well-known/acme-challenge/'
+const ACME_CHALLENGE_PREFIX_NO_SLASH = '/.well-known/acme-challenge'
 const ACME_CHALLENGE_PATH_RE = /^\/\.well-known\/acme-challenge\/[A-Za-z0-9_-]{1,256}$/
-const TRAVERSAL_RE = /(?:^|\/)\.\.(?:\/|$)|%2e|%2f|%5c|\\/i
+const TRAVERSAL_RE = /(?:^|\/)\.\.(?:\/|$)|%2e|%2f|%5c|%25|\\|;/i
 
 export interface OriginGuardOptions {
   /** Header the CDN injects on the origin hop (case-insensitive), e.g. `x-origin-verify`. */
@@ -64,6 +66,8 @@ export interface OriginGuard {
   (req: Request): Response | undefined
   /** Whether a given hostname is in the protected set. */
   protects: (hostname: string) => boolean
+  /** Lowercased secret header name so callers can strip it before proxying upstream. */
+  header: string
 }
 
 const DEFAULT_EXEMPT = [ACME_CHALLENGE_PREFIX]
@@ -96,14 +100,24 @@ function rawPathnameOf(rawUrl: string): string {
 }
 
 function isExemptPath(req: Request, pathname: string, exemptPaths: string[]): boolean {
-  for (const prefix of exemptPaths) {
-    if (prefix === ACME_CHALLENGE_PREFIX) {
+  for (const rawPrefix of exemptPaths) {
+    const prefix = rawPrefix.trim()
+    if (!prefix)
+      continue
+    if (prefix === ACME_CHALLENGE_PREFIX || prefix === ACME_CHALLENGE_PREFIX_NO_SLASH) {
       if ((req.method === 'GET' || req.method === 'HEAD') && ACME_CHALLENGE_PATH_RE.test(pathname))
         return true
       continue
     }
-    if (pathname.startsWith(prefix) && !TRAVERSAL_RE.test(pathname))
+    if (TRAVERSAL_RE.test(pathname))
+      continue
+    if (prefix.endsWith('/')) {
+      if (pathname.startsWith(prefix))
+        return true
+    }
+    else if (pathname === prefix || pathname.startsWith(`${prefix}/`)) {
       return true
+    }
   }
   return false
 }
@@ -150,5 +164,6 @@ export function createOriginGuard(options: OriginGuardOptions): OriginGuard {
     return new Response(forbidden, { status: 403, headers: { 'content-type': 'text/plain' } })
   }) as OriginGuard
   guard.protects = protects
+  guard.header = header
   return guard
 }

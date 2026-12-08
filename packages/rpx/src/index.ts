@@ -168,14 +168,14 @@ export type { UpstreamPool, UpstreamState } from './load-balancer'
 
 export { buildRedirectLocation, resolveRedirect } from './redirect'
 export type { RedirectRouteConfig, ResolvedRedirect } from './redirect'
-export { ACME_CHALLENGE_PREFIX, readAcmeChallenge } from './acme-challenge'
+export { ACME_CHALLENGE_PREFIX, readAcmeChallenge, readAcmeChallengeAsync } from './acme-challenge'
 
 export { isWildcardPattern, matchesWildcard, matchHost } from './host-match'
 
 export { createOriginGuard } from './origin-guard'
 export type { OriginGuard, OriginGuardOptions } from './origin-guard'
 
-export { enforceBasicAuth, parseHtpasswd, resolveAuth } from './auth'
+export { enforceBasicAuth, enforceBasicAuthAsync, parseHtpasswd, resolveAuth } from './auth'
 export type { ResolvedAuth } from './auth'
 
 export {

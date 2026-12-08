@@ -21,8 +21,13 @@ import { log } from './logger'
 export interface ResolvedAuth {
   /** Realm string shown in the browser's auth prompt. */
   realm: string
-  /** Constant-time credential check. */
+  /** Constant-time credential check (synchronous). */
   verify: (username: string, password: string) => boolean
+  /**
+   * Async constant-time credential check that offloads bcrypt verification to
+   * Bun's worker thread pool so expensive hashes never block the event loop.
+   */
+  verifyAsync?: (username: string, password: string) => Promise<boolean>
 }
 
 /**
@@ -96,10 +101,14 @@ function apr1Crypt(password: string, salt: string): string {
   return `$apr1$${salt}$${encoded}`
 }
 
-/** Verify a plaintext password against a single htpasswd hash field. */
+function isBcryptHash(hash: string): boolean {
+  return /^\$2[aby]?\$/.test(hash)
+}
+
+/** Verify a plaintext password against a single htpasswd hash field (sync). */
 function verifyHtpasswdHash(password: string, hash: string): boolean {
   // bcrypt ($2a/$2b/$2y) — htpasswd -B / modern default.
-  if (/^\$2[aby]?\$/.test(hash)) {
+  if (isBcryptHash(hash)) {
     try {
       return Bun.password.verifySync(password, hash)
     }
@@ -125,6 +134,19 @@ function verifyHtpasswdHash(password: string, hash: string): boolean {
     return false
   // Plaintext htpasswd entry (no recognizable hash prefix).
   return safeEqual(password, hash)
+}
+
+/** Async variant that offloads bcrypt verification off the main event loop. */
+async function verifyHtpasswdHashAsync(password: string, hash: string): Promise<boolean> {
+  if (isBcryptHash(hash)) {
+    try {
+      return await Bun.password.verify(password, hash)
+    }
+    catch {
+      return false
+    }
+  }
+  return verifyHtpasswdHash(password, hash)
 }
 
 /** Parse an htpasswd file body into a `user → hash` map (last entry wins). */
@@ -178,7 +200,7 @@ export function resolveAuth(cfg?: BasicAuthConfig): ResolvedAuth | undefined {
     // not be loaded or contained no entries — never silently expose the route.
     if (htpasswdConfigured) {
       log.error(`Auth configured with htpasswdFile "${cfg.htpasswdFile}" yielded no usable entries; failing closed`)
-      return { realm, verify: () => false }
+      return { realm, verify: () => false, verifyAsync: async () => false }
     }
     return undefined
   }
@@ -197,6 +219,16 @@ export function resolveAuth(cfg?: BasicAuthConfig): ResolvedAuth | undefined {
     }
   }
 
+  const needsEqualize = (hash: string): boolean => {
+    if (!dummyHash)
+      return false
+    if (isBcryptHash(dummyHash) && !isBcryptHash(hash))
+      return true
+    if (dummyHash.startsWith('$apr1$') && !isBcryptHash(hash) && !hash.startsWith('$apr1$'))
+      return true
+    return false
+  }
+
   const verify = (username: string, password: string): boolean => {
     let ok = false
     // Check every inline credential without short-circuiting (constant work).
@@ -211,6 +243,8 @@ export function resolveAuth(cfg?: BasicAuthConfig): ResolvedAuth | undefined {
       if (hash) {
         if (verifyHtpasswdHash(password, hash))
           ok = true
+        else if (!ok && dummyHash && needsEqualize(hash))
+          verifyHtpasswdHash(password, dummyHash)
       }
       else if (dummyHash) {
         verifyHtpasswdHash(password, dummyHash)
@@ -219,7 +253,65 @@ export function resolveAuth(cfg?: BasicAuthConfig): ResolvedAuth | undefined {
     return ok
   }
 
-  return { realm, verify }
+  const verifyAsync = async (username: string, password: string): Promise<boolean> => {
+    let ok = false
+    for (const cred of inline) {
+      const userOk = safeEqual(username, cred.username)
+      const passOk = safeEqual(password, cred.password)
+      if (userOk && passOk)
+        ok = true
+    }
+    if (htpasswd) {
+      const hash = htpasswd.get(username)
+      if (hash) {
+        if (await verifyHtpasswdHashAsync(password, hash))
+          ok = true
+        else if (!ok && dummyHash && needsEqualize(hash))
+          await verifyHtpasswdHashAsync(password, dummyHash)
+      }
+      else if (dummyHash) {
+        await verifyHtpasswdHashAsync(password, dummyHash)
+      }
+    }
+    return ok
+  }
+
+  return { realm, verify, verifyAsync }
+}
+
+function parseBasicCredentials(req: Request): { username: string, password: string } | null {
+  const header = req.headers.get('authorization') ?? ''
+  const sep = header.indexOf(' ')
+  const scheme = sep === -1 ? header : header.slice(0, sep)
+  const encoded = sep === -1 ? '' : header.slice(sep + 1).trim()
+
+  if (scheme.toLowerCase() !== 'basic' || !encoded || encoded.length > MAX_AUTH_ENCODED_LEN)
+    return null
+
+  let decoded = ''
+  try {
+    decoded = Buffer.from(encoded, 'base64').toString('utf8')
+  }
+  catch {
+    return null
+  }
+  const idx = decoded.indexOf(':')
+  if (idx < 0)
+    return null
+  return { username: decoded.slice(0, idx), password: decoded.slice(idx + 1) }
+}
+
+function unauthorizedChallenge(rawRealm: string): Response {
+  // Keep only printable ASCII excluding `"` and `\` so non-Latin1 characters
+  // or CTLs cannot throw TypeError or break out of WWW-Authenticate.
+  const realm = rawRealm.replace(/[^\x20-\x7E]|["\\]/g, '') || 'Restricted'
+  return new Response('401 Unauthorized', {
+    status: 401,
+    headers: {
+      'www-authenticate': `Basic realm="${realm}", charset="UTF-8"`,
+      'content-type': 'text/plain; charset=utf-8',
+    },
+  })
 }
 
 /**
@@ -232,32 +324,29 @@ export function enforceBasicAuth(req: Request, pathname: string, auth: ResolvedA
   if ((req.method === 'GET' || req.method === 'HEAD') && ACME_CHALLENGE_PATH_RE.test(pathname))
     return undefined
 
-  const header = req.headers.get('authorization') ?? ''
-  const sep = header.indexOf(' ')
-  const scheme = sep === -1 ? header : header.slice(0, sep)
-  const encoded = sep === -1 ? '' : header.slice(sep + 1).trim()
+  const creds = parseBasicCredentials(req)
+  if (creds && auth.verify(creds.username, creds.password))
+    return undefined
 
-  if (scheme.toLowerCase() === 'basic' && encoded && encoded.length <= MAX_AUTH_ENCODED_LEN) {
-    let decoded = ''
-    try {
-      decoded = Buffer.from(encoded, 'base64').toString('utf8')
-    }
-    catch {
-      decoded = ''
-    }
-    const idx = decoded.indexOf(':')
-    if (idx >= 0 && auth.verify(decoded.slice(0, idx), decoded.slice(idx + 1)))
+  return unauthorizedChallenge(auth.realm)
+}
+
+/**
+ * Async variant of {@link enforceBasicAuth} that offloads bcrypt verification
+ * off the main event loop. Preferred in async request handlers.
+ */
+export async function enforceBasicAuthAsync(req: Request, pathname: string, auth: ResolvedAuth): Promise<Response | undefined> {
+  if ((req.method === 'GET' || req.method === 'HEAD') && ACME_CHALLENGE_PATH_RE.test(pathname))
+    return undefined
+
+  const creds = parseBasicCredentials(req)
+  if (creds) {
+    const ok = auth.verifyAsync
+      ? await auth.verifyAsync(creds.username, creds.password)
+      : auth.verify(creds.username, creds.password)
+    if (ok)
       return undefined
   }
 
-  // Strip quotes, backslashes, and ASCII control chars so the realm cannot
-  // break out of or corrupt the WWW-Authenticate header value.
-  const realm = auth.realm.replace(/[\x00-\x1F\x7F"\\]/g, '')
-  return new Response('401 Unauthorized', {
-    status: 401,
-    headers: {
-      'www-authenticate': `Basic realm="${realm}", charset="UTF-8"`,
-      'content-type': 'text/plain; charset=utf-8',
-    },
-  })
+  return unauthorizedChallenge(auth.realm)
 }
