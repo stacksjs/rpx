@@ -1,12 +1,6 @@
 import type { BaseProxyConfig, OnDemandSitesConfig, ProxyOption, StartOptions } from '../src/types'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import * as process from 'node:process'
-import { fileURLToPath } from 'node:url'
-
-// Preserve the caller's working directory while shielding module-load time from
-// any unrelated Stacks app bunfig/preloader, then restore cwd before actions run.
-const invocationCwd = process.cwd()
-process.chdir(join(dirname(fileURLToPath(import.meta.url)), '..'))
 import { CLI } from '@stacksjs/clapp'
 import { getConfig } from '../src/config'
 import { listDiscoverableSites, siteIdForHost } from '../src/site-resolver'
@@ -34,12 +28,7 @@ import { startProxies, startProxy } from '../src/start'
 import { isMultiProxyConfig } from '../src/utils'
 import { version } from '../src/version'
 
-try {
-  process.chdir(invocationCwd)
-}
-catch {
-  // Invocation directory may no longer exist; continue from package dir.
-}
+const invocationCwd = process.cwd()
 
 const cli = new CLI('rpx')
 
@@ -93,8 +82,16 @@ cli
   .example('rpx start --single-port-mode --https-port 8443')
   .action(async (options?: CLIOptions) => {
     const userConfig = await getConfig(invocationCwd)
-    const httpPort = parsePort(options?.httpPort)
-    const httpsPort = parsePort(options?.httpsPort)
+    let httpPort: number | undefined
+    let httpsPort: number | undefined
+    try {
+      httpPort = parsePort(options?.httpPort)
+      httpsPort = parsePort(options?.httpsPort)
+    }
+    catch (err) {
+      console.error(`Invalid CLI option: ${(err as Error).message}`)
+      process.exit(1)
+    }
 
     // Parse optional --start-command into StartOptions
     let startOptions: StartOptions | undefined
@@ -113,11 +110,32 @@ cli
       }
     }
 
+    // Build explicit TLS override only when certificate paths were supplied on the CLI.
+    const hasTlsPaths = Boolean(options?.keyPath || options?.certPath || options?.caCertPath)
+    const httpsOpt = hasTlsPaths
+      ? {
+          keyPath: options?.keyPath,
+          certPath: options?.certPath,
+          caCertPath: options?.caCertPath,
+        }
+      : userConfig.https
+
+    // Keep hostsManagement decoupled from --hosts-cleanup (omitting --hosts-cleanup
+    // means "don't delete entries on exit", NOT "disable hosts management").
+    const cleanupOpt = (options?.certsCleanup !== undefined || options?.hostsCleanup !== undefined)
+      ? {
+          certs: options?.certsCleanup ?? (typeof userConfig.cleanup === 'object' ? userConfig.cleanup?.certs : userConfig.cleanup) ?? false,
+          hosts: options?.hostsCleanup ?? (typeof userConfig.cleanup === 'object' ? userConfig.cleanup?.hosts : userConfig.cleanup) ?? false,
+        }
+      : userConfig.cleanup
+
     if (!options?.from || !options.to) {
       return startProxies({
         ...userConfig,
         ...(options?.from ? { from: options.from } : {}),
         ...(options?.to ? { to: options.to } : {}),
+        ...(hasTlsPaths ? { https: httpsOpt } : {}),
+        ...(options?.certsCleanup !== undefined || options?.hostsCleanup !== undefined ? { cleanup: cleanupOpt } : {}),
         ...(options?.verbose !== undefined ? { verbose: options.verbose } : {}),
         ...(options?.changeOrigin !== undefined ? { changeOrigin: options.changeOrigin } : {}),
         ...(options?.imgx !== undefined ? { imgx: options.imgx } : {}),
@@ -130,39 +148,20 @@ cli
       })
     }
 
-    // Build explicit TLS override only when certificate paths were supplied on the CLI.
-    const hasTlsPaths = Boolean(options.keyPath || options.certPath || options.caCertPath)
-    const httpsOpt = hasTlsPaths
-      ? {
-          keyPath: options.keyPath,
-          certPath: options.certPath,
-          caCertPath: options.caCertPath,
-        }
-      : userConfig.https
-
-    // Keep hostsManagement decoupled from --hosts-cleanup (omitting --hosts-cleanup
-    // means "don't delete entries on exit", NOT "disable hosts management").
-    const cleanupOpt = (options.certsCleanup || options.hostsCleanup)
-      ? {
-          certs: options.certsCleanup || false,
-          hosts: options.hostsCleanup || false,
-        }
-      : userConfig.cleanup
-
     const proxyOptions: ProxyOption = {
       from: options.from,
       to: options.to,
       https: httpsOpt,
       cleanup: cleanupOpt,
       hostsManagement: userConfig.hostsManagement ?? true,
-      verbose: options.verbose || false,
-      changeOrigin: options.changeOrigin || false,
-      imgx: options.imgx || false,
-      singlePortMode: options.singlePortMode || false,
-      httpPort,
-      httpsPort,
-      viaDaemon: options.viaDaemon || false,
-      id: options.id,
+      verbose: options.verbose ?? userConfig.verbose ?? false,
+      changeOrigin: options.changeOrigin ?? userConfig.changeOrigin ?? false,
+      imgx: options.imgx ?? userConfig.imgx ?? false,
+      singlePortMode: options.singlePortMode ?? userConfig.singlePortMode ?? false,
+      httpPort: httpPort ?? userConfig.httpPort,
+      httpsPort: httpsPort ?? userConfig.httpsPort,
+      viaDaemon: options.viaDaemon ?? userConfig.viaDaemon ?? false,
+      id: options.id ?? userConfig.id,
       ...(startOptions ? { start: startOptions } : {}),
     }
 
@@ -198,10 +197,15 @@ cli
   })
 
 cli
-  .command('watch:stop <proxy>', 'Stop the dev server for a specific proxy')
+  .command('watch:stop <proxy>', 'Stop a dev server managed in the current rpx process')
   .option('--verbose', 'Enable verbose logging')
   .action(async (proxyId: string, options: { verbose?: boolean }) => {
     try {
+      if (!processManager.isRunning(proxyId)) {
+        console.log(`No running dev server tracked for "${proxyId}" in this CLI process.`)
+        console.log('For background daemon routes, use `rpx unregister <id>` or `rpx daemon:stop`.')
+        return
+      }
       await processManager.stopProcess(proxyId, options.verbose)
       console.log(`Stopped dev server for ${proxyId}`)
     }
@@ -212,12 +216,12 @@ cli
   })
 
 cli
-  .command('watch:stopall', 'Stop all running dev servers')
+  .command('watch:stopall', 'Stop all dev servers managed in the current rpx process')
   .option('--verbose', 'Enable verbose logging')
   .action(async (options: { verbose?: boolean }) => {
     try {
       await processManager.stopAll(options.verbose)
-      console.log('Stopped all dev servers')
+      console.log('Stopped all dev servers in this CLI process (for daemon routes, use `rpx daemon:stop`).')
     }
     catch (err) {
       console.error('Failed to stop all dev servers:', err)
@@ -263,7 +267,16 @@ function parsePositiveInt(value: number | string | undefined, flagName: string):
   return n
 }
 
-function formatRegistryTarget(entry: { from?: import('../src/types').ProxyFrom, static?: string | import('../src/types').StaticRouteConfig }): string {
+function formatRegistryTarget(entry: {
+  from?: import('../src/types').ProxyFrom
+  static?: string | import('../src/types').StaticRouteConfig
+  redirect?: string | import('../src/redirect').RedirectRouteConfig
+}): string {
+  if (entry.redirect) {
+    const to = typeof entry.redirect === 'string' ? entry.redirect : entry.redirect.to
+    const status = typeof entry.redirect === 'string' ? 301 : (entry.redirect.status ?? 301)
+    return `redirect ${status} → ${to}`
+  }
   if (entry.static)
     return `static ${typeof entry.static === 'string' ? entry.static : entry.static.dir}`
   if (Array.isArray(entry.from))
@@ -396,7 +409,14 @@ cli
   .option('--no-force', 'Do not escalate to SIGKILL after timeout')
   .option('--verbose', 'Enable verbose logging')
   .action(async (opts: { rpxDir?: string, timeout?: number | string, force?: boolean, verbose?: boolean }) => {
-    const timeoutMs = typeof opts.timeout === 'string' ? Number.parseInt(opts.timeout, 10) : opts.timeout
+    let timeoutMs: number | undefined
+    try {
+      timeoutMs = parsePositiveInt(opts.timeout, '--timeout')
+    }
+    catch (err) {
+      console.error(`Invalid CLI option: ${(err as Error).message}`)
+      process.exit(1)
+    }
     const result = await stopDaemon({
       rpxDir: opts.rpxDir,
       timeoutMs,
@@ -543,19 +563,21 @@ cli
 
 cli
   .command('unregister <id>', 'Remove a previously registered app from the rpx daemon')
-  .option('--registry-dir <path>', 'Override the registry dir (default ~/.stacks/rpx/registry.d)')
+  .option('--rpx-dir <path>', 'Override the rpx state dir (default ~/.stacks/rpx)')
+  .option('--registry-dir <path>', 'Override the registry dir (default <rpx-dir>/registry.d)')
   .option('--verbose', 'Enable verbose logging')
-  .action(async (id: string, opts: { registryDir?: string, verbose?: boolean }) => {
+  .action(async (id: string, opts: { rpxDir?: string, registryDir?: string, verbose?: boolean }) => {
     if (!isValidId(id)) {
       console.error(`invalid id: ${JSON.stringify(id)}`)
       process.exit(1)
     }
-    const existing = await readEntry(id, opts.registryDir, opts.verbose)
+    const registryDir = opts.registryDir ?? (opts.rpxDir ? join(opts.rpxDir, 'registry.d') : undefined)
+    const existing = await readEntry(id, registryDir, opts.verbose)
     if (!existing) {
       console.log(`no registry entry for id=${id}`)
       return
     }
-    await removeEntry(id, opts.registryDir, opts.verbose)
+    await removeEntry(id, registryDir, opts.verbose)
     console.log(`unregistered ${existing.to} (id=${id})`)
   })
 
@@ -576,20 +598,22 @@ cli
 cli
   .command('sites', 'List the on-demand sites rpx can boot (and which are currently live)')
   .option('--roots <dirs>', 'Comma-separated roots to scan (overrides config; default ~/Code)')
-  .option('--registry-dir <path>', 'Override the registry dir (default ~/.stacks/rpx/registry.d)')
+  .option('--rpx-dir <path>', 'Override the rpx state dir (default ~/.stacks/rpx)')
+  .option('--registry-dir <path>', 'Override the registry dir (default <rpx-dir>/registry.d)')
   .option('--json', 'Emit machine-readable JSON')
-  .action(async (opts: { roots?: string, registryDir?: string, json?: boolean }) => {
+  .action(async (opts: { roots?: string, rpxDir?: string, registryDir?: string, json?: boolean }) => {
     const onDemand = await resolveOnDemandSitesConfig(opts.roots)
     const sites = listDiscoverableSites(onDemand)
-    const entries = await readAll(opts.registryDir).catch(() => [])
-    const liveHosts = new Set(entries.map(e => e.to))
+    const registryDir = opts.registryDir ?? (opts.rpxDir ? join(opts.rpxDir, 'registry.d') : undefined)
+    const entries = await readAll(registryDir).catch(() => [])
+    const liveHosts = new Set(entries.map(e => e.to.toLowerCase()))
 
     const rows = sites.map(s => ({
       host: s.host,
       dir: s.dir,
       command: s.command,
       source: s.source,
-      live: liveHosts.has(s.host),
+      live: liveHosts.has(s.host.toLowerCase()),
     }))
 
     if (opts.json) {
@@ -612,27 +636,74 @@ cli
     }
   })
 
+function normalizeLogHost(raw: string): string {
+  const stripped = raw.trim().replace(/^https?:\/\//i, '').split('/')[0] ?? raw
+  if (stripped.startsWith('[')) {
+    const end = stripped.indexOf(']')
+    return (end === -1 ? stripped : stripped.slice(0, end + 1)).toLowerCase()
+  }
+  const colon = stripped.indexOf(':')
+  return (colon === -1 ? stripped : stripped.slice(0, colon)).toLowerCase()
+}
+
 cli
   .command('logs <host>', "Show an on-demand site's boot log (e.g. rpx logs myapp.localhost)")
   .option('--rpx-dir <path>', 'Override the rpx state dir (default ~/.stacks/rpx)')
   .option('--lines <n>', 'Show only the last N lines (default: all)')
   .action(async (host: string, opts: { rpxDir?: string, lines?: number | string }) => {
-    const { readFile } = await import('node:fs/promises')
-    const { join } = await import('node:path')
-    const rpxDir = opts.rpxDir ?? getDaemonRpxDir()
-    const normalizedHost = (host.split(':')[0] ?? host).toLowerCase()
-    const logPath = join(rpxDir, 'sites', `${siteIdForHost(normalizedHost)}.log`)
-    let text: string
+    let n: number | undefined
     try {
-      text = await readFile(logPath, 'utf8')
+      n = parsePositiveInt(opts.lines, '--lines')
+    }
+    catch (err) {
+      console.error(`Invalid CLI option: ${(err as Error).message}`)
+      process.exit(1)
+    }
+
+    const { createReadStream } = await import('node:fs')
+    const { open } = await import('node:fs/promises')
+    const { Buffer } = await import('node:buffer')
+    const rpxDir = opts.rpxDir ?? getDaemonRpxDir()
+    const normalizedHost = normalizeLogHost(host)
+    const logPath = join(rpxDir, 'sites', `${siteIdForHost(normalizedHost)}.log`)
+
+    if (!n) {
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const stream = createReadStream(logPath)
+          stream.on('error', reject)
+          stream.on('end', resolve)
+          stream.pipe(process.stdout, { end: false })
+        })
+      }
+      catch {
+        console.log(`no log for ${host} (it may not have been booted yet) — looked in ${logPath}`)
+      }
+      return
+    }
+
+    // Bounded tail read (at most 512 KiB from EOF) so `--lines` never loads a huge log into RAM.
+    const MAX_TAIL_BYTES = 512 * 1024
+    let fh: Awaited<ReturnType<typeof open>> | null = null
+    try {
+      fh = await open(logPath, 'r')
+      const st = await fh.stat()
+      if (st.size === 0)
+        return
+      const readLen = Math.min(st.size, MAX_TAIL_BYTES)
+      const buf = Buffer.allocUnsafe(readLen)
+      const { bytesRead } = await fh.read(buf, 0, readLen, st.size - readLen)
+      const text = buf.toString('utf8', 0, bytesRead)
+      const lines = text.endsWith('\n') ? text.slice(0, -1).split('\n') : text.split('\n')
+      const out = lines.slice(-n).join('\n')
+      process.stdout.write(out.length > 0 ? `${out}\n` : '')
     }
     catch {
       console.log(`no log for ${host} (it may not have been booted yet) — looked in ${logPath}`)
-      return
     }
-    const n = parsePositiveInt(opts.lines, '--lines')
-    const lines = text.split('\n')
-    process.stdout.write((n ? lines.slice(-n) : lines).join('\n'))
+    finally {
+      await fh?.close().catch(() => {})
+    }
   })
 
 cli.command('version', 'Show the version of the Reverse Proxy CLI').action(() => {
