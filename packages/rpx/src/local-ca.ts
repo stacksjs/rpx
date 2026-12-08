@@ -12,7 +12,7 @@
 import type { CertificateOptions } from '@stacksjs/tlsx'
 import type { DefaultTlsContext, SniTlsEntry } from './sni'
 import type { LocalCaConfig, OnDemandTlsConfig } from './types'
-import { X509Certificate, createPrivateKey, randomUUID } from 'node:crypto'
+import { X509Certificate, createPrivateKey } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import { isIP } from 'node:net'
 import * as path from 'node:path'
@@ -20,7 +20,7 @@ import * as tlsx from '@stacksjs/tlsx'
 import { ensureRootCA, getRootCAPaths, isCertTrusted } from './https'
 import { log } from './logger'
 import { matchesAllowedSuffix } from './on-demand'
-import { debugLog } from './utils'
+import { debugLog, writeFileAtomic } from './utils'
 
 export const LOCAL_CA_LEAF_CERT_FILENAME = 'rpx-local-host.crt'
 export const LOCAL_CA_LEAF_KEY_FILENAME = 'rpx-local-host.key'
@@ -198,6 +198,10 @@ export function leafRenewalReason(
   if (missingIps.length > 0)
     return `missing IP SAN(s): ${missingIps.join(', ')}`
 
+  const caNotAfter = new Date(ca.validTo).getTime()
+  if (Number.isNaN(caNotAfter) || caNotAfter <= now.getTime())
+    return 'Root CA expired'
+
   const notAfter = new Date(leaf.validTo).getTime()
   const notBefore = new Date(leaf.validFrom).getTime()
   if (Number.isNaN(notAfter) || Number.isNaN(notBefore))
@@ -341,14 +345,10 @@ export async function ensureLocalCa(cfg: LocalCaConfig, options: EnsureLocalCaOp
     const leaf = await tlsx.generateCertificate(leafOptions)
     cert = leaf.certificate
     key = leaf.privateKey
-    const suffix = `${process.pid}.${randomUUID().slice(0, 8)}.tmp`
-    const tmpKey = `${paths.keyPath}.${suffix}`
-    const tmpCert = `${paths.certPath}.${suffix}`
-    await fs.writeFile(tmpKey, key, { encoding: 'utf8', mode: 0o600 })
-    await fs.chmod(tmpKey, 0o600).catch(() => {})
-    await fs.writeFile(tmpCert, cert, { encoding: 'utf8', mode: 0o644 })
-    await fs.rename(tmpKey, paths.keyPath)
-    await fs.rename(tmpCert, paths.certPath)
+    await Promise.all([
+      writeFileAtomic(paths.keyPath, key, 0o600),
+      writeFileAtomic(paths.certPath, cert, 0o644),
+    ])
     if (verbose)
       log.success(`Minted local certificate for ${[...resolved.hosts, ...resolved.ips].join(', ')} (${renewalReason})`)
   }

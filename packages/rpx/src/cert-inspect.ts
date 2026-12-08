@@ -35,7 +35,9 @@ export function readCertCommonName(certPath: string): string | null {
 export function certIncludesSanHostnames(certPath: string, hostnames: string[]): boolean {
   try {
     const x509 = new X509Certificate(readFileSync(certPath))
-    return hostnames.every(host => Boolean(x509.checkHost(host)))
+    // Chrome/browsers do not accept `*.localhost` wildcards for concrete `.localhost`
+    // hostnames, so require explicit SAN matches for `*.localhost` targets.
+    return hostnames.every(host => Boolean(x509.checkHost(host, { wildcards: !host.endsWith('.localhost') })))
   }
   catch {
     return false

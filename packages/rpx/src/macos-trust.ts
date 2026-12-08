@@ -6,7 +6,10 @@ import { debugLog, execSudoFileSync } from './utils'
 
 /** Chrome/Edge need SSL + basic trust policies — plain trustRoot often leaves "trust settings: 0". */
 export const MACOS_CA_TRUST_FLAGS = '-d -r trustRoot -p ssl -p basic'
-export const MACOS_CA_TRUST_ARGS: readonly string[] = ['-d', '-r', 'trustRoot', '-p', 'ssl', '-p', 'basic']
+/** Trust args for the user's login keychain (omits `-d` admin store flag). */
+export const MACOS_USER_CA_TRUST_ARGS: readonly string[] = ['-r', 'trustRoot', '-p', 'ssl', '-p', 'basic']
+/** Trust args for the system keychain (includes `-d` admin store flag, requires sudo). */
+export const MACOS_CA_TRUST_ARGS: readonly string[] = ['-d', ...MACOS_USER_CA_TRUST_ARGS]
 
 export const MACOS_SYSTEM_KEYCHAIN = '/Library/Keychains/System.keychain'
 
@@ -84,27 +87,30 @@ export function pruneStaleRootCas(options: PruneStaleRootCasOptions): void {
 }
 
 /**
- * True when the Root CA is trusted for SSL to `serverName` (macOS verify-cert).
+ * True when the Root CA is trusted for SSL (macOS `security verify-cert -p ssl`).
  */
 export function isRootCaTrustedForSsl(
   caPath: string,
-  serverName: string,
+  serverName = 'rpx.localhost',
   options?: { verbose?: boolean },
 ): boolean {
   if (process.platform !== 'darwin')
     return false
 
   try {
+    // `-p ssl` selects the SSL evaluation policy (`-R offline` controls revocation).
+    // Do not pass `-s <leafHost>` against a Root CA cert because the Root CA's CN
+    // is the CA name, not the leaf domain.
     execFileSync(
       'security',
-      ['verify-cert', '-c', caPath, '-s', serverName, '-l', '-L', '-R', 'ssl'],
+      ['verify-cert', '-c', caPath, '-p', 'ssl', '-l', '-L', '-R', 'offline'],
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
     )
-    debugLog('ssl', `verify-cert ${serverName}: trusted`, options?.verbose)
+    debugLog('ssl', `verify-cert (${serverName}): trusted`, options?.verbose)
     return true
   }
   catch {
-    debugLog('ssl', `verify-cert ${serverName}: not trusted`, options?.verbose)
+    debugLog('ssl', `verify-cert (${serverName}): not trusted`, options?.verbose)
     return false
   }
 }
@@ -166,7 +172,7 @@ export function trustRootCaForBrowsers(
   try {
     execFileSync(
       'security',
-      ['add-trusted-cert', ...MACOS_CA_TRUST_ARGS, '-k', loginKeychain, caPath],
+      ['add-trusted-cert', ...MACOS_USER_CA_TRUST_ARGS, '-k', loginKeychain, caPath],
       { stdio: 'ignore' },
     )
   }
@@ -180,5 +186,4 @@ export function trustRootCaForBrowsers(
   }
 
   return isRootCaTrustedForSsl(caPath, serverName, { verbose: options.verbose })
-    || isRootCaFingerprintInKeychains(caPath, { verbose: options.verbose })
 }
