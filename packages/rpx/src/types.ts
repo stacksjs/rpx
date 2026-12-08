@@ -50,6 +50,11 @@ export interface StaticRouteConfig {
    * `Cache-Control` max-age (seconds) for served files. Default: `0`.
    */
   maxAge?: number
+  /**
+   * Whether hidden dot-prefixed segments (e.g. `.env`, `.git`) may be served.
+   * `.well-known` is always allowed. Default: `'deny'`.
+   */
+  dotfiles?: 'deny' | 'allow'
 }
 
 /**
