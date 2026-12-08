@@ -53,6 +53,7 @@ import type { SiteSnapshot } from './site-supervisor'
 import { renderFailedPage, renderStartingPage } from './site-splash'
 import { resolveStaticRoute } from './static-files'
 import { resolveAuth } from './auth'
+import { resolveRedirect } from './redirect'
 import { gcStaleEntries, getRegistryDir, isPidAlive, readAll, watchRegistry } from './registry'
 import type { RegistryEntry } from './registry'
 import { removeStaleRpxHosts } from './hosts'
@@ -332,6 +333,14 @@ export function entryToRoute(
   const cleanUrls = entry.cleanUrls ?? false
   const basePath = normalizePathPrefix(entry.path)
   const auth = resolveAuth(entry.auth)
+  if (entry.redirect) {
+    return {
+      redirect: resolveRedirect(entry.redirect),
+      cleanUrls,
+      basePath,
+      auth,
+    }
+  }
   if (entry.static) {
     return {
       static: resolveStaticRoute(entry.static, cleanUrls),
@@ -344,7 +353,7 @@ export function entryToRoute(
   }
   const from = entry.from ?? 'localhost:1'
   const primaryFrom = primaryUpstreamUrl(from)
-  const fromUrl = new URL(primaryFrom.startsWith('http') ? primaryFrom : `http://${primaryFrom}`)
+  const fromUrl = new URL(/^https?:\/\//i.test(primaryFrom) ? primaryFrom : `http://${primaryFrom}`)
 
   let pool = poolCache.get(entry.id)
   // A registry entry keeps its `id` across in-place edits (e.g. `from`, weights,
@@ -398,12 +407,16 @@ async function bootstrapTls(opts: DaemonOptions, registryDir: string, extraHosts
   if (typeof opts.https === 'object' && typeof proxyOpts.https === 'object')
     proxyOpts.https = { ...proxyOpts.https, ...opts.https }
 
+  const resolvedCertPath = typeof proxyOpts.https === 'object' && proxyOpts.https.certPath
+    ? proxyOpts.https.certPath
+    : SHARED_DEV_HOST_CERT_PATH
+
   let sslConfig = await checkExistingCertificates(proxyOpts)
   // `force` regenerates even when the coverage check passes — needed for on-demand
   // hosts, because the dev cert's `*.localhost` wildcard makes the check think a
   // new `<app>.localhost` is already covered, yet Chrome rejects `*.localhost` and
   // demands an EXPLICIT per-host SAN. Forcing adds the host name literally.
-  if (sslConfig && (force || !certIncludesSanHostnames(SHARED_DEV_HOST_CERT_PATH, hostnames))) {
+  if (sslConfig && (force || !certIncludesSanHostnames(resolvedCertPath, hostnames))) {
     debugLog('daemon', `regenerating shared cert for host(s): ${hostnames.join(', ')}`, opts.verbose)
     clearSslConfigCache()
     sslConfig = null
@@ -456,11 +469,14 @@ async function elevateDaemonToRoot(
   // `sudo -S` reads the password from stdin; `-n` (no password) relies on a
   // cached credential. Either way we never block on an interactive prompt.
   const sudoArgs = sudoPassword
-    ? ['-S', '-p', '', 'env', ...forwardedEnv, ...inner]
-    : ['-n', 'env', ...forwardedEnv, ...inner]
+    ? ['-S', '-p', '', 'env', ...forwardedEnv, '--', ...inner]
+    : ['-n', 'env', ...forwardedEnv, '--', ...inner]
 
   debugLog('daemon', `elevating daemon via sudo for privileged ports ${httpsPort}/${httpPort}`, verbose)
-  const child = nodeSpawn('sudo', sudoArgs, { detached: true, stdio: ['pipe', 'ignore', 'ignore'] })
+  const child = nodeSpawn('sudo', sudoArgs, {
+    detached: true,
+    stdio: [sudoPassword ? 'pipe' : 'ignore', 'ignore', 'ignore'],
+  })
 
   let spawnError: Error | null = null
   let sudoExitCode: number | null = null
@@ -468,6 +484,7 @@ async function elevateDaemonToRoot(
   child.once('exit', (code) => { sudoExitCode = code ?? 0 })
 
   if (sudoPassword && child.stdin) {
+    child.stdin.on('error', () => {})
     child.stdin.write(`${sudoPassword}\n`)
     child.stdin.end()
   }
@@ -509,6 +526,10 @@ async function elevateDaemonToRoot(
     }
     await new Promise(resolve => setTimeout(resolve, 50))
   }
+  if (child.pid) {
+    try { process.kill(child.pid, 'SIGTERM') }
+    catch {}
+  }
   throw new Error(`rpx daemon failed to elevate within 15000ms (rpxDir=${rpxDir})`)
 }
 
@@ -531,16 +552,82 @@ let crashGuardsInstalled = false
  * gateway down. Idempotent so the worker/coordinator entry points can each call
  * it without stacking duplicate handlers.
  */
+const CRASH_WINDOW_MS = 10_000
+const MAX_CRASHES_PER_WINDOW = 20
+
 function installDaemonCrashGuards(): void {
   if (crashGuardsInstalled)
     return
   crashGuardsInstalled = true
+  const crashTimestamps: number[] = []
+  const recordCrash = (kind: string, detail: string): void => {
+    const now = Date.now()
+    crashTimestamps.push(now)
+    while (crashTimestamps.length > 0 && now - crashTimestamps[0]! > CRASH_WINDOW_MS)
+      crashTimestamps.shift()
+    if (crashTimestamps.length > MAX_CRASHES_PER_WINDOW) {
+      log.error(`rpx daemon: fatal crash loop (${crashTimestamps.length} ${kind}s in ${CRASH_WINDOW_MS / 1000}s); exiting so supervisor can restart: ${detail}`)
+      process.exit(1)
+    }
+    log.error(`rpx daemon: ${kind} (continuing): ${detail}`)
+  }
   process.on('uncaughtException', (err) => {
-    log.error(`rpx daemon: uncaught exception (continuing): ${(err as Error)?.stack ?? err}`)
+    recordCrash('uncaught exception', (err as Error)?.stack ?? String(err))
   })
   process.on('unhandledRejection', (reason) => {
-    log.error(`rpx daemon: unhandled rejection (continuing): ${reason}`)
+    recordCrash('unhandled rejection', reason instanceof Error ? (reason.stack ?? reason.message) : String(reason))
   })
+}
+
+/** Gracefully drain a Bun server with a bounded deadline before force-closing. */
+async function drainServer(server: ReturnType<typeof Bun.serve> | null, graceMs = 3000): Promise<void> {
+  if (!server)
+    return
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([
+      Promise.resolve(server.stop(false)),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          try {
+            server.stop(true)
+          }
+          catch {}
+          resolve()
+        }, graceMs)
+        timer.unref?.()
+      }),
+    ])
+  }
+  catch {
+    try {
+      server.stop(true)
+    }
+    catch {}
+  }
+  finally {
+    if (timer)
+      clearTimeout(timer)
+  }
+}
+
+/** Build HostRoutes safely so one malformed registry entry never freezes healthy routes. */
+function safeBuildHostRoutes(
+  entries: RegistryEntry[],
+  upstreamPools: Map<string, UpstreamPool>,
+  verbose?: boolean,
+): HostRoutes<ProxyRoute> {
+  const valid: Array<{ host: string, path?: string, route: ProxyRoute }> = []
+  for (const e of entries) {
+    try {
+      valid.push({ host: e.to, path: e.path, route: entryToRoute(e, upstreamPools) })
+    }
+    catch (err) {
+      log.warn(`rpx daemon: skipping malformed registry entry "${e.id}": ${(err as Error).message}`)
+      debugLog('daemon', `skipped registry entry ${e.id}: ${err}`, verbose)
+    }
+  }
+  return buildHostRoutes(valid)
 }
 
 /**
@@ -744,6 +831,8 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   if (workers > 1) {
     if (plainHttp)
       throw new Error('rpx daemon: https: false is not supported with workers > 1 (the cluster shares the HTTPS port only); run a single process')
+    if (httpsPort === 0)
+      throw new Error('rpx daemon: ephemeral httpsPort=0 is not supported with workers > 1; pass an explicit port')
     if (opts.onDemandSites?.enabled)
       log.warn('rpx: on-demand sites are not supported in cluster mode (workers > 1); ignoring')
     return runDaemonCoordinator(opts, { rpxDir, registryDir, httpsPort, httpPort, hostname, hostnameIsDefault, verbose, gcIntervalMs, workers })
@@ -770,9 +859,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   }
 
   function rebuild(entries: RegistryEntry[]): void {
-    routingTable = buildHostRoutes(
-      entries.map(e => ({ host: e.to, path: e.path, route: entryToRoute(e, upstreamPools) })),
-    )
+    routingTable = safeBuildHostRoutes(entries, upstreamPools, verbose)
     pruneRegistryUpstreamPools(new Set(entries.map(e => e.id)), upstreamPools)
     const hosts = Array.from(routingTable.keys())
     debugLog('daemon', `routing table now covers ${hosts.length} host(s): ${hosts.join(', ') || '<empty>'}`, verbose)
@@ -990,7 +1077,9 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
           const target = rebuildLatest
           rebuildLatest = null
           debugLog('daemon', `rebuilding :443 with ${target.length} SNI cert(s)`, verbose)
-          httpsServer?.stop(false)
+          const prevServer = httpsServer
+          httpsServer = null
+          await drainServer(prevServer, 2000)
           let lastErr: unknown
           let rebound = false
           const REBIND_MAX_ATTEMPTS = 60
@@ -1188,9 +1277,11 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       await supervisor?.stopAll().catch((err) => {
         debugLog('daemon', `site supervisor stopAll failed: ${err}`, verbose)
       })
-      // `stop(false)` lets in-flight requests drain before closing the listener.
-      httpsServer?.stop(false)
-      httpServer?.stop(false)
+      // Gracefully drain in-flight requests before releasing pools and lock.
+      await Promise.all([
+        drainServer(httpsServer, 3000),
+        drainServer(httpServer, 3000),
+      ])
       await tearDownDevelopmentDns({ rpxDir, verbose }).catch((err) => {
         debugLog('daemon', `DNS teardown failed: ${err}`, verbose)
       })
@@ -1249,6 +1340,8 @@ interface ClusterSni {
   dev: { key: string, cert: string, ca?: string } | null
   /** Default (no-SNI) context, e.g. the local-CA leaf. Absent in older files. */
   defaultTls?: DefaultTlsContext | null
+  /** Memory cap forwarded from coordinator so workers honor `opts.maxTlsContexts`. */
+  maxTlsContexts?: number
 }
 
 /** Path of the file the coordinator publishes the live SNI set to for workers. */
@@ -1260,11 +1353,21 @@ function clusterSniPath(rpxDir: string): string {
  * Atomically publish the current cert+key material with mode `0600` so private
  * keys are never world-readable and workers never read a partial file.
  */
-async function writeClusterSni(rpxDir: string, sni: SniEntry[], dev: ClusterSni['dev'], defaultTls: DefaultTlsContext | null = null): Promise<void> {
+async function writeClusterSni(
+  rpxDir: string,
+  sni: SniEntry[],
+  dev: ClusterSni['dev'],
+  defaultTls: DefaultTlsContext | null = null,
+  maxTlsContexts?: number,
+): Promise<void> {
   const target = clusterSniPath(rpxDir)
   const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`
   try {
-    await fsp.writeFile(tmp, JSON.stringify({ sni, dev, defaultTls } satisfies ClusterSni), { encoding: 'utf8', mode: 0o600 })
+    await fsp.writeFile(
+      tmp,
+      JSON.stringify({ sni, dev, defaultTls, maxTlsContexts } satisfies ClusterSni),
+      { encoding: 'utf8', mode: 0o600 },
+    )
     await fsp.chmod(tmp, 0o600).catch(() => {})
     await fsp.rename(tmp, target)
   }
@@ -1274,23 +1377,32 @@ async function writeClusterSni(rpxDir: string, sni: SniEntry[], dev: ClusterSni[
   }
 }
 
-async function readClusterSni(rpxDir: string): Promise<ClusterSni> {
+async function readClusterSni(rpxDir: string): Promise<ClusterSni | null> {
   try {
-    return JSON.parse(await fsp.readFile(clusterSniPath(rpxDir), 'utf8')) as ClusterSni
+    const parsed = JSON.parse(await fsp.readFile(clusterSniPath(rpxDir), 'utf8')) as Partial<ClusterSni>
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.sni))
+      return null
+    return {
+      sni: parsed.sni,
+      dev: parsed.dev ?? null,
+      defaultTls: parsed.defaultTls ?? null,
+      maxTlsContexts: typeof parsed.maxTlsContexts === 'number' ? parsed.maxTlsContexts : undefined,
+    }
   }
   catch {
-    return { sni: [], dev: null }
+    return null
   }
 }
 
 /** Build the Bun.serve `tls` option from a published SNI set (or the dev fallback). */
 function clusterTlsFor(cfg: ClusterSni): Bun.TLSOptions | Bun.TLSOptions[] | undefined {
-  // The coordinator already applied `maxTlsContexts` before publishing.
   if (cfg.sni.length > 0)
-    return buildListenerTls({ sni: cfg.sni, defaultTls: cfg.defaultTls ?? null })
+    return buildListenerTls({ sni: cfg.sni, defaultTls: cfg.defaultTls ?? null, maxTlsContexts: cfg.maxTlsContexts })
   if (cfg.dev)
     return withLowMemoryTls({ key: cfg.dev.key, cert: cfg.dev.cert, ca: cfg.dev.ca, requestCert: false, rejectUnauthorized: false })
-  return undefined // no certs published yet; handshakes fail until the first SIGHUP reload
+  if (cfg.defaultTls)
+    return withLowMemoryTls({ key: cfg.defaultTls.key, cert: cfg.defaultTls.cert })
+  return undefined
 }
 
 /**
@@ -1326,7 +1438,7 @@ export async function runDaemonWorker(ctx: WorkerCtx): Promise<DaemonHandle> {
   const getRoute = (host: string, pathname: string): ProxyRoute | undefined =>
     matchHostRoute(routingTable, host, pathname)
   const rebuild = (entries: RegistryEntry[]): void => {
-    routingTable = buildHostRoutes(entries.map(e => ({ host: e.to, path: e.path, route: entryToRoute(e, upstreamPools) })))
+    routingTable = safeBuildHostRoutes(entries, upstreamPools, verbose)
     pruneRegistryUpstreamPools(new Set(entries.map(e => e.id)), upstreamPools)
   }
   rebuild(await readAll(registryDir, verbose))
@@ -1335,7 +1447,7 @@ export async function runDaemonWorker(ctx: WorkerCtx): Promise<DaemonHandle> {
   const wsHandler = createProxyWebSocketHandler(verbose)
 
   let stopped = false
-  const serve = (cfg: ClusterSni, tls = clusterTlsFor(cfg)): ReturnType<typeof Bun.serve> => serveDualStack({
+  const serve = (tls: Bun.TLSOptions | Bun.TLSOptions[]): ReturnType<typeof Bun.serve> => serveDualStack({
     maxRequestBodySize: proxyMaxRequestBodySize(),
     idleTimeout: proxyIdleTimeout(),
     port: httpsPort,
@@ -1353,7 +1465,17 @@ export async function runDaemonWorker(ctx: WorkerCtx): Promise<DaemonHandle> {
     },
   }, hostnameIsDefault, verbose)
 
-  let httpsServer = serve(await readClusterSni(rpxDir))
+  // Never downgrade :443 to plaintext HTTP: if cluster-sni.json is missing or
+  // empty at worker boot, fall back to the neutral self-signed TLS context.
+  const initialCfg = await readClusterSni(rpxDir)
+  let initialTls = initialCfg ? clusterTlsFor(initialCfg) : undefined
+  if (!initialTls) {
+    const fb = await fallbackTlsContext(verbose)
+    if (!fb)
+      throw new Error('rpx worker: no TLS material published and fallback cert minting failed; refusing to serve plaintext on HTTPS port')
+    initialTls = withLowMemoryTls({ cert: fb.cert, key: fb.key })
+  }
+  let httpsServer = serve(initialTls)
 
   // Single-flight SIGHUP TLS reload so concurrent SIGHUP bursts cannot leak listeners.
   let reloadInFlight = false
@@ -1370,10 +1492,15 @@ export async function runDaemonWorker(ctx: WorkerCtx): Promise<DaemonHandle> {
       while (!stopped && reloadQueued) {
         reloadQueued = false
         const cfg = await readClusterSni(rpxDir)
+        const nextTls = cfg ? clusterTlsFor(cfg) : undefined
+        if (!nextTls) {
+          log.error('rpx worker reloadTls: failed to read valid TLS material from cluster-sni.json; keeping existing HTTPS listener')
+          continue
+        }
         let next: ReturnType<typeof Bun.serve> | null = null
         for (let attempt = 0; attempt < 20 && !stopped; attempt++) {
           try {
-            next = serve(cfg)
+            next = serve(nextTls)
             break
           }
           catch {
@@ -1390,7 +1517,7 @@ export async function runDaemonWorker(ctx: WorkerCtx): Promise<DaemonHandle> {
         }
         const old = httpsServer
         httpsServer = next
-        old.stop(false) // drain the old listener now that the new one is live
+        void drainServer(old, 3000) // drain the old listener now that the new one is live
       }
     }
     finally {
@@ -1414,7 +1541,7 @@ export async function runDaemonWorker(ctx: WorkerCtx): Promise<DaemonHandle> {
     detachSignal('SIGTERM', onSignal)
     detachSignal('SIGINT', onSignal)
     watcher.close()
-    httpsServer.stop(false)
+    await drainServer(httpsServer, 3000)
     pruneRegistryUpstreamPools(new Set(), upstreamPools)
     resolveDone()
     return done
@@ -1472,7 +1599,7 @@ async function runDaemonCoordinator(opts: DaemonOptions, ctx: CoordinatorCtx): P
     let devSslConfig: SSLConfig | null = null
     if (sniTls.length === 0)
       devSslConfig = await bootstrapTls(opts, registryDir)
-    const dev: ClusterSni['dev'] = devSslConfig
+    let dev: ClusterSni['dev'] = devSslConfig
       ? { key: devSslConfig.key, cert: devSslConfig.cert, ca: Array.isArray(devSslConfig.ca) ? devSslConfig.ca.join('\n') : devSslConfig.ca }
       : null
 
@@ -1483,10 +1610,34 @@ async function runDaemonCoordinator(opts: DaemonOptions, ctx: CoordinatorCtx): P
         catch { /* already gone */ }
       }
     }
-    /** Republish certs (capped at `maxTlsContexts`) then tell workers to reload. */
+    // Single-flight latest-wins SNI publisher so concurrent cert issuances never
+    // overwrite a newer cluster-sni.json with an older snapshot.
+    let publishInFlight = false
+    let publishLatest: SniEntry[] | null = null
     async function publishSni(entries: SniEntry[]): Promise<void> {
-      await writeClusterSni(rpxDir, capTlsContexts(entries, opts.maxTlsContexts, verbose), dev, defaultTls)
-      signalWorkers('SIGHUP')
+      if (stopped)
+        return
+      publishLatest = entries
+      if (publishInFlight)
+        return
+      publishInFlight = true
+      try {
+        while (!stopped && publishLatest) {
+          const target = publishLatest
+          publishLatest = null
+          await writeClusterSni(
+            rpxDir,
+            capTlsContexts(target, opts.maxTlsContexts, verbose),
+            dev,
+            defaultTls,
+            opts.maxTlsContexts,
+          )
+          signalWorkers('SIGHUP')
+        }
+      }
+      finally {
+        publishInFlight = false
+      }
     }
 
     // On-demand TLS lives on the coordinator (it owns :80 + ACME). New certs are
@@ -1510,12 +1661,19 @@ async function runDaemonCoordinator(opts: DaemonOptions, ctx: CoordinatorCtx): P
         })
       : null
 
-    await writeClusterSni(rpxDir, capTlsContexts(onDemand ? onDemand.sniEntries() : sniTls, opts.maxTlsContexts, verbose), dev, defaultTls)
+    await writeClusterSni(
+      rpxDir,
+      capTlsContexts(onDemand ? onDemand.sniEntries() : sniTls, opts.maxTlsContexts, verbose),
+      dev,
+      defaultTls,
+      opts.maxTlsContexts,
+    )
 
     // DNS + hosts + registry GC (workers handle routing themselves).
     const initialEntries = await readAll(registryDir, verbose)
     // Routed hosts, for the reactive-issuance gate on :80 (workers route).
     let routeHosts = new Set(initialEntries.map(e => e.to).filter(Boolean))
+    let lastCoordDevSanKey = [...routeHosts].sort().join(',')
     await reconcileStaleDevelopmentDns({ rpxDir, verbose }).catch((err) => {
       debugLog('daemon', `DNS reconcile on start failed: ${err}`, verbose)
     })
@@ -1527,6 +1685,19 @@ async function runDaemonCoordinator(opts: DaemonOptions, ctx: CoordinatorCtx): P
     watcher = watchRegistry(
       (entries) => {
         routeHosts = new Set(entries.map(e => e.to).filter(Boolean))
+        const nextSanKey = [...routeHosts].sort().join(',')
+        if (sniTls.length === 0 && !onDemand && dev && nextSanKey !== lastCoordDevSanKey) {
+          lastCoordDevSanKey = nextSanKey
+          bootstrapTls(opts, registryDir)
+            .then((refreshed) => {
+              devSslConfig = refreshed
+              dev = { key: refreshed.key, cert: refreshed.cert, ca: Array.isArray(refreshed.ca) ? refreshed.ca.join('\n') : refreshed.ca }
+              return publishSni([])
+            })
+            .catch((err) => {
+              debugLog('daemon', `coordinator dev TLS refresh failed: ${err}`, verbose)
+            })
+        }
         syncDevelopmentDnsFromRegistry(entries, { rpxDir, verbose, ownerPid: process.pid }).catch((err) => {
           debugLog('daemon', `DNS sync on registry change failed: ${err}`, verbose)
         })
@@ -1607,6 +1778,10 @@ async function runDaemonCoordinator(opts: DaemonOptions, ctx: CoordinatorCtx): P
           restartCount++
           if (restartCount > MAX_RESTARTS) {
             log.error(`rpx: worker keeps exiting (code ${code}); giving up after ${MAX_RESTARTS} restarts in ${Math.round(RESTART_WINDOW_MS / 1000)}s`)
+            if (procs.length === 0) {
+              log.error('rpx: all cluster workers are dead; shutting down coordinator so supervisor can restart')
+              stop().finally(() => process.exit(1))
+            }
             return
           }
           const backoff = Math.min(MAX_BACKOFF_MS, 100 * 2 ** Math.min(restartCount, 8))
@@ -1648,7 +1823,7 @@ async function runDaemonCoordinator(opts: DaemonOptions, ctx: CoordinatorCtx): P
       if (gcInterval)
         clearInterval(gcInterval)
       watcher?.close()
-      httpServer?.stop(false)
+      await drainServer(httpServer, 3000)
       signalWorkers('SIGTERM')
       await Promise.race([
         Promise.all(procs.map(p => p.exited)),
@@ -1842,7 +2017,9 @@ function looksLikeRpxProcess(pid: number): boolean {
     }).trim()
     if (!cmdline)
       return false
-    return /\b(?:rpx|bun|node)\b/i.test(cmdline) || cmdline.includes('daemon')
+    // Require an explicit rpx marker rather than generic `bun`/`node`/`daemon`
+    // so PID reuse never kills an unrelated Node/Bun server or dbus-daemon.
+    return /\brpx\b/i.test(cmdline) || cmdline.includes('daemon:start') || cmdline.includes('RPX_DAEMON')
   }
   catch {
     // If `ps` is unavailable, don't break stopping — fall back to allowing it.
@@ -1918,8 +2095,13 @@ export async function stopDaemon(opts: StopDaemonOptions = {}): Promise<StopDaem
     else if (code !== 'ESRCH')
       throw err
   }
-  // SIGKILL bypasses the cleanup handler, so remove the pid file ourselves.
+  // Wait briefly for the kernel to reap the killed process before removing lock files.
+  const killDeadline = Date.now() + 2000
+  while (Date.now() < killDeadline && isPidAlive(pid))
+    await new Promise(resolve => setTimeout(resolve, pollMs))
+  // SIGKILL bypasses the cleanup handler, so remove the pid file & cluster-sni.json ourselves.
   await releaseDaemonLock(rpxDir, pid)
+  await fsp.unlink(clusterSniPath(rpxDir)).catch(() => {})
   await tearDownDevelopmentDns({ rpxDir, verbose }).catch((err) => {
     debugLog('daemon', `DNS teardown after SIGKILL: ${err}`, verbose)
   })

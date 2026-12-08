@@ -11,6 +11,7 @@
  * The daemon's PID-GC reaps anything we miss if this process dies `kill -9`.
  */
 import type { BasicAuthConfig, ImgxOptions, LoadBalancerConfig, PathRewrite, ProxyFrom, StaticRouteConfig } from './types'
+import type { RedirectRouteConfig } from './redirect'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import * as process from 'node:process'
@@ -45,6 +46,8 @@ export interface DaemonRunnerProxy {
   pathRewrites?: PathRewrite[]
   /** Serve a local directory for this route instead of proxying. */
   static?: string | StaticRouteConfig
+  /** Answer with an HTTP redirect instead of proxying or serving files. */
+  redirect?: string | RedirectRouteConfig
   /** Load-balancing strategy/health-check config when `from` is a multi-upstream pool. */
   loadBalancer?: LoadBalancerConfig
 }
@@ -113,40 +116,55 @@ export async function runViaDaemon(opts: DaemonRunnerOptions): Promise<void> {
   })
 
   const createdAt = new Date().toISOString()
-  for (const p of resolved) {
-    await writeEntry({
-      id: p.id,
-      from: p.from,
-      to: p.to,
-      path: p.path,
-      pid: opts.persistent ? undefined : process.pid,
-      cwd: process.cwd(),
-      createdAt,
-      cleanUrls: p.cleanUrls,
-      changeOrigin: p.changeOrigin,
-      imgx: p.imgx,
-      scan: p.scan,
-      auth: p.auth,
-      pathRewrites: p.pathRewrites,
-      static: p.static,
-      loadBalancer: p.loadBalancer,
-    }, registryDir, verbose)
+  const writtenIds: string[] = []
+  let result: Awaited<ReturnType<typeof ensureDaemonRunning>>
+  try {
+    for (const p of resolved) {
+      await writeEntry({
+        id: p.id,
+        from: p.from,
+        to: p.to,
+        path: p.path,
+        pid: opts.persistent ? undefined : process.pid,
+        cwd: process.cwd(),
+        createdAt,
+        cleanUrls: p.cleanUrls,
+        changeOrigin: p.changeOrigin,
+        imgx: p.imgx,
+        scan: p.scan,
+        auth: p.auth,
+        pathRewrites: p.pathRewrites,
+        static: p.static,
+        redirect: p.redirect,
+        loadBalancer: p.loadBalancer,
+      }, registryDir, verbose)
+      writtenIds.push(p.id)
+    }
+
+    result = await ensureDaemonRunning({
+      rpxDir: opts.rpxDir,
+      verbose,
+      spawnCommand: opts.spawnCommand,
+      startupTimeoutMs: opts.startupTimeoutMs,
+      spawnEnv: opts.spawnEnv,
+    })
+  }
+  catch (err) {
+    // Roll back any registry entries already written if a later write or daemon
+    // startup fails (critical when persistent=true omits pid).
+    for (const id of writtenIds)
+      await removeEntry(id, registryDir, verbose).catch(() => {})
+    throw err
   }
 
-  const result = await ensureDaemonRunning({
-    rpxDir: opts.rpxDir,
-    verbose,
-    spawnCommand: opts.spawnCommand,
-    startupTimeoutMs: opts.startupTimeoutMs,
-    spawnEnv: opts.spawnEnv,
-  })
-
   for (const p of resolved) {
-    const target = p.static
-      ? `static ${typeof p.static === 'string' ? p.static : p.static.dir}`
-      : Array.isArray(p.from)
-        ? p.from.map(u => (typeof u === 'string' ? u : u.url)).join(', ')
-        : p.from
+    const target = p.redirect
+      ? `redirect ${typeof p.redirect === 'string' ? p.redirect : p.redirect.to}`
+      : p.static
+        ? `static ${typeof p.static === 'string' ? p.static : p.static.dir}`
+        : Array.isArray(p.from)
+          ? p.from.map(u => (typeof u === 'string' ? u : u.url)).join(', ')
+          : p.from
     log.success(`https://${p.to}  →  ${target}`)
   }
   log.info(`(via rpx daemon pid=${result.pid}; \`rpx daemon:status\` to inspect)`)
@@ -157,39 +175,41 @@ export async function runViaDaemon(opts: DaemonRunnerOptions): Promise<void> {
   // Cleanup registry entries on shutdown so the daemon's routing table reflects
   // reality immediately (its PID-GC would catch us eventually, but this is
   // faster and avoids a stale-route window).
-  let cleaned = false
   const dirForCleanup = registryDir ?? getRegistryDir()
-  const idsForCleanup = resolved.map(p => p.id)
+  const remainingIds = new Set(resolved.map(p => p.id))
+  let cleanupPromise: Promise<void> | null = null
 
-  const cleanup = async (): Promise<void> => {
-    if (cleaned)
-      return
-    cleaned = true
-    for (const id of idsForCleanup) {
-      await removeEntry(id, registryDir, verbose).catch((err) => {
-        debugLog('runner', `removeEntry(${id}) failed: ${err}`, verbose)
-      })
+  const cleanup = (): Promise<void> => {
+    if (!cleanupPromise) {
+      cleanupPromise = (async () => {
+        for (const id of [...remainingIds]) {
+          await removeEntry(id, registryDir, verbose).catch((err) => {
+            debugLog('runner', `removeEntry(${id}) failed: ${err}`, verbose)
+          })
+          remainingIds.delete(id)
+        }
+      })()
     }
+    return cleanupPromise
   }
 
   const onSignal = (sig: NodeJS.Signals): void => {
-    debugLog('runner', `received ${sig}, unregistering ${idsForCleanup.length} entries`, verbose)
+    debugLog('runner', `received ${sig}, unregistering ${remainingIds.size} entries`, verbose)
     cleanup().finally(() => process.exit(0))
   }
   process.once('SIGINT', onSignal)
   process.once('SIGTERM', onSignal)
 
   // Last-resort sync cleanup if the process exits without our signal handlers
-  // running (e.g. a thrown uncaught exception or `process.exit()` from elsewhere).
+  // finishing (e.g. a thrown uncaught exception or overlapping signals).
   process.once('exit', () => {
-    if (cleaned)
-      return
-    for (const id of idsForCleanup) {
+    for (const id of remainingIds) {
       try {
         fs.unlinkSync(path.join(dirForCleanup, `${id}.json`))
       }
       catch {}
     }
+    remainingIds.clear()
   })
 
   // Park forever; signal handlers do the actual exiting.
