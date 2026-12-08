@@ -282,4 +282,24 @@ describe('watchRegistry', () => {
 
     expect(seenAuth[seenAuth.length - 1]).toBe('2')
   })
+
+  it('supports redirect entries and leaves mismatched files intact on read', async () => {
+    const redir: RegistryEntry = {
+      id: 'redir-app',
+      to: 'www.example.test',
+      redirect: { to: 'https://example.test', status: 301 },
+      cwd: process.cwd(),
+      createdAt: new Date().toISOString(),
+    }
+    await writeEntry(redir, tmpDir)
+    const all = await readAll(tmpDir)
+    expect(all.find(e => e.id === 'redir-app')?.redirect).toEqual({ to: 'https://example.test', status: 301 })
+
+    // A file whose internal id does not match filename is ignored on read but not deleted
+    const mismatchPath = path.join(tmpDir, 'mismatched.json')
+    await fsp.writeFile(mismatchPath, JSON.stringify({ ...redir, id: 'other-id' }), 'utf8')
+    const afterMismatch = await readAll(tmpDir)
+    expect(afterMismatch.find(e => e.id === 'other-id')).toBeUndefined()
+    expect(await fsp.access(mismatchPath).then(() => true, () => false)).toBe(true)
+  })
 })

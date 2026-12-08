@@ -15,6 +15,7 @@
  *     the registry directory.
  */
 import type { BasicAuthConfig, ImgxOptions, LoadBalancerConfig, PathRewrite, ProxyFrom, StaticRouteConfig } from './types'
+import type { RedirectRouteConfig } from './redirect'
 import { randomUUID } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as fsp from 'node:fs/promises'
@@ -57,6 +58,8 @@ export interface RegistryEntry {
   scan?: boolean | import('./scan').ScanOptions
   /** Serve a local directory for this route instead of proxying. */
   static?: string | StaticRouteConfig
+  /** Answer with an HTTP redirect instead of proxying or serving files. */
+  redirect?: string | RedirectRouteConfig
   /** Optional HTTP Basic auth gate for this route. */
   auth?: BasicAuthConfig
   /** Load-balancing strategy/health-check config when `from` is a multi-upstream pool. */
@@ -104,6 +107,14 @@ export function isPidAlive(pid: number): boolean {
   }
 }
 
+function isValidUpstreamItem(item: unknown): boolean {
+  if (typeof item === 'string')
+    return item.trim().length > 0
+  if (item && typeof item === 'object' && 'url' in item)
+    return typeof (item as { url?: unknown }).url === 'string' && ((item as { url: string }).url).trim().length > 0
+  return false
+}
+
 function isValidEntry(value: unknown): value is RegistryEntry {
   if (!value || typeof value !== 'object')
     return false
@@ -112,18 +123,19 @@ function isValidEntry(value: unknown): value is RegistryEntry {
   // (manual entries from `rpx register`) the daemon's PID-GC skips it.
   const pidOk = e.pid === undefined
     || (typeof e.pid === 'number' && Number.isInteger(e.pid) && e.pid > 0)
-  // A route forwards to an upstream (`from`) OR serves files (`static`). `from`
-  // is either a plain `host:port` string or an array of upstreams/targets.
-  const hasFrom = (typeof e.from === 'string' && e.from.length > 0)
-    || (Array.isArray(e.from) && e.from.length > 0)
-  const hasStatic = typeof e.static === 'string'
-    || (!!e.static && typeof e.static === 'object' && typeof (e.static as StaticRouteConfig).dir === 'string')
+  // A route forwards to an upstream (`from`), serves files (`static`), or redirects (`redirect`).
+  const hasFrom = (typeof e.from === 'string' && e.from.trim().length > 0)
+    || (Array.isArray(e.from) && e.from.length > 0 && e.from.every(isValidUpstreamItem))
+  const hasStatic = (typeof e.static === 'string' && e.static.trim().length > 0)
+    || (!!e.static && typeof e.static === 'object' && typeof (e.static as StaticRouteConfig).dir === 'string' && (e.static as StaticRouteConfig).dir.trim().length > 0)
+  const hasRedirect = (typeof e.redirect === 'string' && e.redirect.trim().length > 0)
+    || (!!e.redirect && typeof e.redirect === 'object' && typeof (e.redirect as RedirectRouteConfig).to === 'string' && (e.redirect as RedirectRouteConfig).to.trim().length > 0)
   // path is optional; when present it must be a string.
   const pathOk = e.path === undefined || typeof e.path === 'string'
   return (
     typeof e.id === 'string' && isValidId(e.id)
-    && (hasFrom || hasStatic)
-    && typeof e.to === 'string' && e.to.length > 0
+    && (hasFrom || hasStatic || hasRedirect)
+    && typeof e.to === 'string' && e.to.trim().length > 0
     && pathOk
     && pidOk
     && typeof e.createdAt === 'string'
@@ -178,17 +190,17 @@ export async function removeEntry(id: string, dir: string = getRegistryDir(), ve
 }
 
 /**
- * Read a single entry by id. Returns `null` if missing or malformed (malformed
- * files are deleted so they don't keep poisoning subsequent reads).
+ * Read a single entry by id. Returns `null` if missing, malformed, or if
+ * `parsed.id !== id` (so a mismatched file can never trick GC into deleting
+ * another route's file). Read-only: never mutates files on disk.
  */
 export async function readEntry(id: string, dir: string = getRegistryDir(), verbose?: boolean): Promise<RegistryEntry | null> {
   const target = entryPath(dir, id)
   try {
     const raw = await fsp.readFile(target, 'utf8')
     const parsed = JSON.parse(raw)
-    if (!isValidEntry(parsed)) {
-      debugLog('registry', `entry ${id} failed validation, removing`, verbose)
-      await fsp.unlink(target).catch(() => {})
+    if (!isValidEntry(parsed) || parsed.id !== id) {
+      debugLog('registry', `entry ${id} failed validation or id mismatch, skipping`, verbose)
       return null
     }
     return parsed
@@ -293,6 +305,7 @@ export function watchRegistry(
   let closed = false
   let lastSignature: string | null = null
   let pollInFlight = false
+  let generation = 0
 
   const signatureFor = (entries: RegistryEntry[]): string => {
     return JSON.stringify(
@@ -309,6 +322,7 @@ export function watchRegistry(
           imgx: entry.imgx,
           scan: entry.scan,
           static: entry.static,
+          redirect: entry.redirect,
           auth: entry.auth,
           loadBalancer: entry.loadBalancer,
         }))
@@ -320,9 +334,15 @@ export function watchRegistry(
     pending = null
     if (closed)
       return
+    const gen = ++generation
     readAll(dir, verbose)
       .then((entries) => {
-        lastSignature = signatureFor(entries)
+        if (closed || gen !== generation)
+          return
+        const sig = signatureFor(entries)
+        if (lastSignature !== null && sig === lastSignature)
+          return
+        lastSignature = sig
         return onChange(entries)
       })
       .catch((err) => {

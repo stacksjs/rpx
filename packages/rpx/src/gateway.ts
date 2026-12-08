@@ -29,6 +29,7 @@ import type { OriginGuardOptions } from './origin-guard'
 import { readdir, readFile } from 'node:fs/promises'
 import * as path from 'node:path'
 import * as process from 'node:process'
+import { normalizePathPrefix } from './host-routes'
 import { startProxies } from './start'
 import { debugLog } from './utils'
 
@@ -153,11 +154,11 @@ export function mergeGatewayFragments(
   const warn = options.onWarning ?? ((message: string) => console.warn(`[rpx gateway] ${message}`))
 
   const proxies: GatewayRoute[] = []
-  const seen = new Set<string>()
-  const owners = new Map<string, string>()
+  const seenIds = new Map<string, string>()
+  const seenTargets = new Map<string, string>()
   const suffixes = new Set<string>()
   const guardHosts = new Set<string>()
-  const mergedDomains: Record<string, { certPath: string, keyPath: string }> = {}
+  const mergedDomains: Record<string, { certPath: string, keyPath: string }> = Object.create(null)
   let email: string | undefined
   let certsDir = options.certsDir ?? DEFAULT_GATEWAY_CERTS_DIR
   let acmeChallengeWebroot: string | undefined
@@ -170,36 +171,73 @@ export function mergeGatewayFragments(
         warn(`invalid non-object route entry in ${file} ignored`)
         continue
       }
-      const key = route.id || `${route.to}${route.path ?? ''}`
-      if (seen.has(key)) {
-        warn(`duplicate route ${key} in ${file} ignored; first declared by ${owners.get(key)}`)
+      if (typeof route.to !== 'string' || !route.to.trim()) {
+        warn(`route entry in ${file} missing valid "to" hostname; ignored`)
         continue
       }
-      seen.add(key)
-      owners.set(key, file)
+      const normHost = route.to.trim().toLowerCase().replace(/\.$/, '')
+      const normPath = normalizePathPrefix(typeof route.path === 'string' ? route.path : undefined)
+      const targetKey = `${normHost}|${normPath}`
+      const idKey = typeof route.id === 'string' && route.id.trim() ? route.id.trim() : null
+
+      if (idKey && seenIds.has(idKey)) {
+        warn(`duplicate route ${idKey} in ${file} ignored; first declared by ${seenIds.get(idKey)}`)
+        continue
+      }
+      if (seenTargets.has(targetKey)) {
+        warn(`duplicate route ${normHost}${normPath === '/' ? '' : normPath} in ${file} ignored; first declared by ${seenTargets.get(targetKey)}`)
+        continue
+      }
+      if (idKey)
+        seenIds.set(idKey, file)
+      seenTargets.set(targetKey, file)
       proxies.push(route)
     }
-    for (const suffix of fragment.onDemandTls?.allowedSuffixes ?? [])
-      suffixes.add(suffix)
-    if (!email && typeof fragment.onDemandTls?.email === 'string' && fragment.onDemandTls.email.trim())
-      email = fragment.onDemandTls.email.trim()
-    // One gateway, one ACME directory: production wins any disagreement, and
-    // a fragment predating the flag counts as production.
-    if (fragment.onDemandTls && fragment.onDemandTls.staging !== true)
-      anyProduction = true
-    if (fragment.productionCerts?.certsDir)
-      certsDir = fragment.productionCerts.certsDir
-    if (fragment.productionCerts?.domains) {
-      for (const [domain, pair] of Object.entries(fragment.productionCerts.domains))
-        mergedDomains[domain.trim().toLowerCase()] = pair
+
+    const od = fragment.onDemandTls
+    if (od && typeof od === 'object' && od.enabled !== false) {
+      if (Array.isArray(od.allowedSuffixes)) {
+        for (const suffix of od.allowedSuffixes) {
+          if (typeof suffix === 'string' && suffix.trim())
+            suffixes.add(suffix.trim())
+        }
+      }
+      if (!email && typeof od.email === 'string' && od.email.trim())
+        email = od.email.trim()
+      // One gateway, one ACME directory: production wins any disagreement, and
+      // a fragment predating the flag counts as production.
+      if (od.staging !== true)
+        anyProduction = true
+    }
+
+    if (typeof fragment.productionCerts?.certsDir === 'string' && fragment.productionCerts.certsDir.trim())
+      certsDir = fragment.productionCerts.certsDir.trim()
+    if (fragment.productionCerts?.domains && typeof fragment.productionCerts.domains === 'object') {
+      for (const [domain, pair] of Object.entries(fragment.productionCerts.domains)) {
+        const key = domain.trim().toLowerCase()
+        if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype')
+          continue
+        if (!pair || typeof pair !== 'object' || typeof pair.certPath !== 'string' || typeof pair.keyPath !== 'string')
+          continue
+        if (Object.prototype.hasOwnProperty.call(mergedDomains, key)) {
+          warn(`duplicate domain cert for ${key} in ${file} ignored; keeping first declared cert`)
+          continue
+        }
+        mergedDomains[key] = pair
+      }
     }
     if (!acmeChallengeWebroot && typeof fragment.acmeChallengeWebroot === 'string' && fragment.acmeChallengeWebroot.trim())
       acmeChallengeWebroot = fragment.acmeChallengeWebroot.trim()
-    if (fragment.originGuard && fragment.originGuard.header && fragment.originGuard.value) {
-      guard ??= { header: fragment.originGuard.header, value: fragment.originGuard.value }
-      if (fragment.originGuard.header.trim().toLowerCase() === guard.header.trim().toLowerCase() && fragment.originGuard.value === guard.value) {
-        for (const host of fragment.originGuard.hosts ?? [])
-          guardHosts.add(host)
+    const og = fragment.originGuard
+    if (og && typeof og === 'object' && typeof og.header === 'string' && og.header.trim() && typeof og.value === 'string' && og.value) {
+      guard ??= { header: og.header, value: og.value }
+      if (og.header.trim().toLowerCase() === guard.header.trim().toLowerCase() && og.value === guard.value) {
+        if (Array.isArray(og.hosts)) {
+          for (const host of og.hosts) {
+            if (typeof host === 'string' && host.trim())
+              guardHosts.add(host)
+          }
+        }
       }
       else {
         warn(`origin-guard secret in ${file} differs from the one already in force; its hosts stay unguarded rather than rejecting all traffic`)

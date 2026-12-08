@@ -318,6 +318,29 @@ describe('mergeGatewayFragments parity with the ts-cloud assembler', () => {
     expect(merged.productionCerts?.certsDirServerNames).toEqual(['a.example.com', 'b.example.com'])
     expect(warnings).toHaveLength(1)
   })
+
+  it('deduplicates routes by host+path even with distinct ids and respects onDemandTls.enabled === false', () => {
+    const warnings: string[] = []
+    const merged = mergeGatewayFragments([
+      {
+        file: 'first.json',
+        fragment: {
+          proxies: [{ id: 'first-id', to: 'dup.example.com', path: '/api/', from: 'localhost:3001' }],
+          onDemandTls: { enabled: false, allowedSuffixes: ['dup.example.com'], email: 'no@example.com' },
+        },
+      },
+      {
+        file: 'second.json',
+        fragment: {
+          proxies: [{ id: 'second-id', to: 'DUP.EXAMPLE.COM', path: '/api', from: 'localhost:3002' }],
+        },
+      },
+    ], { onWarning: m => warnings.push(m) })
+
+    expect((merged as { proxies: unknown[] }).proxies).toHaveLength(1)
+    expect(merged.onDemandTls).toBeUndefined()
+    expect(warnings.some(w => w.includes('duplicate route'))).toBe(true)
+  })
 })
 
 describe('resolveGatewayOptions', () => {
