@@ -36,7 +36,7 @@ describe('proxy response compression', () => {
     expect(response.headers.get('vary')).toBe('Accept-Encoding')
     expect(response.headers.get('content-length')).toBeNull()
     expect(response.headers.get('accept-ranges')).toBeNull()
-    expect(response.headers.get('etag')).toBeNull()
+    expect(response.headers.get('etag')).toBe('W/"source"')
     expect(await decompressGzip(response)).toBe(source)
   })
 

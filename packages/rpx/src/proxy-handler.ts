@@ -21,10 +21,19 @@ import type { UpstreamPool, UpstreamState } from './load-balancer'
 import type { ResolvedRedirect } from './redirect'
 import type { ResolvedStaticRoute } from './static-files'
 import type { PathRewrite } from './types'
-import { enforceBasicAuth } from './auth'
+import { enforceBasicAuthAsync } from './auth'
+import { canonicalizeRoutePath } from './host-routes'
 import { applyImgxTransform } from './imgx'
-import { markFailure, markSuccess, selectUpstream } from './load-balancer'
-import { connectionOptions, FALLBACK, POOL_BUSY, proxyViaPool, TIMEOUT } from './proxy-pool'
+import { markFailure, markSuccess, selectAlternateUpstream, selectUpstream } from './load-balancer'
+import {
+  connectionOptions,
+  FALLBACK,
+  isPoolBadRequestError,
+  isPoolExpectationFailedError,
+  POOL_BUSY,
+  proxyViaPool,
+  TIMEOUT,
+} from './proxy-pool'
 import { buildRedirectLocation } from './redirect'
 import { scanRequestBody } from './scan'
 import { serveStaticFile } from './static-files'
@@ -179,6 +188,7 @@ function peerAddress(req: Request, server?: ProxyServer): string {
 interface WsData {
   targetUrl: string
   forwardHeaders: Record<string, string>
+  protocols?: string[]
   pool?: UpstreamPool
   upstreamState?: UpstreamState
 }
@@ -216,26 +226,62 @@ function sanitizeWsCloseCode(code: number | undefined): number | undefined {
   return 1000
 }
 
+/** Truncate a WebSocket close reason to RFC 6455's 123-byte UTF-8 limit safely. */
+function truncateWsCloseReason(reason: string | undefined): string {
+  if (!reason)
+    return ''
+  if (Buffer.byteLength(reason, 'utf8') <= 123)
+    return reason
+  let out = ''
+  let bytes = 0
+  for (const ch of reason) {
+    const chBytes = Buffer.byteLength(ch, 'utf8')
+    if (bytes + chBytes > 123)
+      break
+    out += ch
+    bytes += chBytes
+  }
+  return out
+}
+
 function safeCloseClientWs(ws: ServerWebSocket<WsData>, code?: number, reason?: string): void {
   const safeCode = sanitizeWsCloseCode(code)
+  const safeReason = truncateWsCloseReason(reason)
   try {
     if (safeCode === undefined)
       ws.close()
     else
-      ws.close(safeCode, reason ?? '')
+      ws.close(safeCode, safeReason)
   }
-  catch { /* already closing */ }
+  catch {
+    try {
+      if (safeCode === undefined)
+        ws.close()
+      else
+        ws.close(safeCode)
+    }
+    catch { /* already closing */ }
+  }
 }
 
 function safeCloseUpstreamWs(upstream: WebSocket, code?: number, reason?: string): void {
   const safeCode = sanitizeWsCloseCode(code)
+  const safeReason = truncateWsCloseReason(reason)
   try {
     if (safeCode === undefined)
       upstream.close()
     else
-      upstream.close(safeCode, reason ?? '')
+      upstream.close(safeCode, safeReason)
   }
-  catch { /* already closed */ }
+  catch {
+    try {
+      if (safeCode === undefined)
+        upstream.close()
+      else
+        upstream.close(safeCode)
+    }
+    catch { /* already closed */ }
+  }
 }
 
 /**
@@ -251,6 +297,7 @@ export function wsPendingCapBytes(): number {
 
 const HOP_BY_HOP = new Set([
   'connection',
+  'expect',
   'keep-alive',
   'proxy-authenticate',
   'proxy-authorization',
@@ -345,32 +392,49 @@ function addVaryAcceptEncoding(headers: Headers): void {
   headers.set('vary', `${vary}, Accept-Encoding`)
 }
 
+function isCompressibleMediaType(contentTypeHeader: string | null): boolean {
+  const mediaType = (contentTypeHeader ?? '').split(';', 1)[0]?.trim().toLowerCase() ?? ''
+  if (!mediaType || mediaType === 'text/event-stream')
+    return false
+  return COMPRESSIBLE_RESPONSE_TYPES.some(type => mediaType.startsWith(type))
+    || mediaType.includes('+json')
+    || mediaType.includes('+xml')
+}
+
 /**
  * Compress an upstream text response at the proxy boundary when the app did
  * not. Streaming via CompressionStream so TTFB is unaffected.
  */
 export function compressResponseForClient(request: Request, response: Response): Response {
   if (
-    request.method === 'HEAD'
-    || response.status === 204
+    response.status === 204
     || response.status === 206
-    || response.status === 304
-    || !response.body
     || response.headers.has('content-encoding')
     || request.headers.has('range')
   )
     return response
 
-  const acceptEncoding = request.headers.get('accept-encoding')
-  const clientAcceptsGzip = acceptsGzip(acceptEncoding)
-  const contentType = response.headers.get('content-type')?.toLowerCase() ?? ''
-  if (contentType.split(';', 1)[0]?.trim() === 'text/event-stream')
-    return response
-  const isCompressible = COMPRESSIBLE_RESPONSE_TYPES.some(type => contentType.startsWith(type))
-    || contentType.includes('+json')
-    || contentType.includes('+xml')
+  const isCompressible = isCompressibleMediaType(response.headers.get('content-type'))
   if (!isCompressible)
     return response
+
+  if (response.headers.get('cache-control')?.toLowerCase().includes('no-transform'))
+    return response
+
+  // On HEAD / 304 negotiable responses, keep Vary: Accept-Encoding consistent
+  // with GET without attempting to compress a bodyless response.
+  if (request.method === 'HEAD' || response.status === 304 || !response.body) {
+    const vary = response.headers.get('vary')
+    if (vary?.toLowerCase().includes('accept-encoding') || vary?.trim() === '*')
+      return response
+    const headers = new Headers(response.headers)
+    addVaryAcceptEncoding(headers)
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    })
+  }
 
   const declaredLength = response.headers.get('content-length')
   if (declaredLength !== null) {
@@ -379,8 +443,8 @@ export function compressResponseForClient(request: Request, response: Response):
       return response
   }
 
-  if (response.headers.get('cache-control')?.toLowerCase().includes('no-transform'))
-    return response
+  const acceptEncoding = request.headers.get('accept-encoding')
+  const clientAcceptsGzip = acceptsGzip(acceptEncoding)
 
   if (!clientAcceptsGzip) {
     // RFC 9110 §12.5.5: advertise Vary: Accept-Encoding even on uncompressed
@@ -404,7 +468,12 @@ export function compressResponseForClient(request: Request, response: Response):
   headers.delete('content-md5')
   headers.delete('content-digest')
   headers.delete('accept-ranges')
-  headers.delete('etag')
+
+  // Per RFC 9110 §8.8.3, changing content coding invalidates strong validators
+  // but weak ETags remain valid (and preserve 304 caching for static assets).
+  const etag = headers.get('etag')?.trim()
+  if (etag && !etag.startsWith('W/'))
+    headers.set('etag', `W/${etag}`)
 
   return new Response(response.body.pipeThrough(new CompressionStream('gzip')), {
     status: response.status,
@@ -413,21 +482,53 @@ export function compressResponseForClient(request: Request, response: Response):
   })
 }
 
+// eslint-disable-next-line no-control-regex
+const HOST_CTL_RE = /[\x00-\x1F\x7F]/
+
 function extractHostname(req: Request): string {
   const hostHeader = (req.headers.get('host') || '').trim()
-  if (!hostHeader)
+  if (hostHeader) {
+    let host: string
+    if (hostHeader.startsWith('[')) {
+      const end = hostHeader.indexOf(']')
+      host = end !== -1 ? hostHeader.slice(0, end + 1) : hostHeader
+    }
+    else {
+      const colon = hostHeader.indexOf(':')
+      host = colon === -1 ? hostHeader : hostHeader.slice(0, colon)
+    }
+    const lower = host.toLowerCase()
+    return lower.endsWith('.') ? lower.slice(0, -1) : lower
+  }
+  try {
+    const h = new URL(req.url).hostname.toLowerCase()
+    return h.endsWith('.') ? h.slice(0, -1) : h
+  }
+  catch {
     return ''
-  let host: string
-  if (hostHeader.startsWith('[')) {
-    const end = hostHeader.indexOf(']')
-    host = end !== -1 ? hostHeader.slice(0, end + 1) : hostHeader
   }
-  else {
-    const colon = hostHeader.indexOf(':')
-    host = colon === -1 ? hostHeader : hostHeader.slice(0, colon)
+}
+
+/** Preserve validated `Host` (including non-default `:port`) for `x-forwarded-host`. */
+function extractForwardedHost(req: Request, fallbackHostname: string): string {
+  const raw = (req.headers.get('host') || '').trim()
+  if (!raw || HOST_CTL_RE.test(raw))
+    return fallbackHostname
+  return raw
+}
+
+function formatUrlAuthority(hostPort: string): string {
+  if (!hostPort.startsWith('[')) {
+    const first = hostPort.indexOf(':')
+    const last = hostPort.lastIndexOf(':')
+    if (first !== -1 && first !== last)
+      return `[${hostPort}]`
   }
-  const lower = host.toLowerCase()
-  return lower.endsWith('.') ? lower.slice(0, -1) : lower
+  return hostPort
+}
+
+function isIdempotentHttpMethod(method: string): boolean {
+  return method === 'GET' || method === 'HEAD' || method === 'OPTIONS' || method === 'PUT' || method === 'DELETE'
 }
 
 /**
@@ -446,14 +547,6 @@ export function stripBasePath(pathname: string, basePath?: string): string {
   return pathname
 }
 
-/**
- * Select the upstream for this request from the route's load-balancer pool,
- * when it has one. Returns `undefined` for a static/redirect route (no pool,
- * no `sourceHost`) or when an N>1 pool has no healthy upstream left — the
- * caller treats that as a 502. A route with no pool falls back to the plain
- * `sourceHost` string (pre-load-balancer behavior), reported here as a
- * synthetic state with no health tracking.
- */
 function pickUpstream(route: ProxyRoute): UpstreamState | undefined {
   if (route.upstreamPool)
     return selectUpstream(route.upstreamPool)
@@ -462,28 +555,56 @@ function pickUpstream(route: ProxyRoute): UpstreamState | undefined {
   return undefined
 }
 
+/** Strip sensitive proxy-gate headers (Basic auth / CDN origin secret) before forwarding. */
+function headersWithoutProxySecrets(reqHeaders: Headers, stripNames: readonly string[]): Headers {
+  if (stripNames.length === 0)
+    return reqHeaders
+  let needsCopy = false
+  for (const name of stripNames) {
+    if (reqHeaders.has(name)) {
+      needsCopy = true
+      break
+    }
+  }
+  if (!needsCopy)
+    return reqHeaders
+  const copy = new Headers(reqHeaders)
+  for (const name of stripNames)
+    copy.delete(name)
+  return copy
+}
+
+export interface ProxyFetchHandlerOptions {
+  /** Extra lowercased request headers to strip before forwarding (e.g. CDN origin-guard secret). */
+  stripHeaders?: string[]
+}
+
 /**
  * Resolve the upstream target (`host` + `path`) for a request against a route,
- * applying any matching path rewrite. Takes the already-extracted `pathname` so
- * the hot path never re-parses the request URL. `upstream` is the pool
- * selection already made for this request (see {@link pickUpstream}).
+ * evaluating `basePath` and `pathRewrites` against the canonicalized pathname
+ * so `//docs` or `/%61dmin` can never bypass prefix stripping or rewrites.
  */
-function resolveTarget(pathname: string, route: ProxyRoute, upstream: UpstreamState | undefined, verbose?: boolean): { targetHost: string, targetPath: string } {
+function resolveTarget(
+  rawPathname: string,
+  canonicalPathname: string,
+  route: ProxyRoute,
+  upstream: UpstreamState | undefined,
+  verbose?: boolean,
+): { targetHost: string, targetPath: string, rewritten: boolean } {
   let targetHost = upstream?.url ?? route.sourceHost ?? ''
-  // Proxy backends preserve their mount prefix by default (most apps own their
-  // `/api` namespace), opting in to stripping via `stripBasePathPrefix`.
-  // Explicit `pathRewrites` still apply on top of this.
   const stripBase = route.stripBasePathPrefix ?? false
-  let targetPath = stripBase ? stripBasePath(pathname, route.basePath) : pathname
+  const effectivePath = rawPathname === canonicalPathname ? rawPathname : canonicalPathname
+  let targetPath = stripBase ? stripBasePath(effectivePath, route.basePath) : effectivePath
 
   const rewriteMatch = resolvePathRewrite(targetPath, route.pathRewrites)
   if (rewriteMatch) {
     targetHost = rewriteMatch.targetHost
     targetPath = rewriteMatch.targetPath
-    debugLog('request', `Path rewrite: ${pathname} → ${targetHost}${targetPath}`, verbose)
+    debugLog('request', `Path rewrite: ${rawPathname} → ${targetHost}${targetPath}`, verbose)
+    return { targetHost, targetPath, rewritten: true }
   }
 
-  return { targetHost, targetPath }
+  return { targetHost, targetPath, rewritten: false }
 }
 
 /**
@@ -554,10 +675,176 @@ function upstreamTimeoutMsFromEnv(): number {
   return Number.isFinite(v) && v > 0 ? v * 1000 : 0
 }
 
-export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, onNoRoute?: OnNoRoute): ProxyFetchHandler {
+interface DispatchUpstreamContext {
+  req: Request
+  route: ProxyRoute
+  pathname: string
+  canonicalPathname: string
+  search: string
+  hostname: string
+  forwardedHost: string
+  forwardedProto: 'http' | 'https'
+  clientIp: string
+  forwardReqHeaders: Headers
+  forwardBody: ReadableStream<Uint8Array> | null
+  scannedBuffer: Uint8Array | undefined
+  verbose?: boolean
+}
+
+async function dispatchHttpUpstream(
+  ctx: DispatchUpstreamContext,
+  upstream: UpstreamState,
+  allowFailover: boolean,
+): Promise<Response> {
+  const {
+    req,
+    route,
+    pathname,
+    canonicalPathname,
+    search,
+    hostname,
+    forwardedHost,
+    forwardedProto,
+    clientIp,
+    forwardReqHeaders,
+    forwardBody,
+    scannedBuffer,
+    verbose,
+  } = ctx
+  const { targetHost, targetPath, rewritten } = resolveTarget(pathname, canonicalPathname, route, upstream, verbose)
+  const originOverride = route.changeOrigin ? `http://${formatUrlAuthority(targetHost)}` : undefined
+  // If a pathRewrite directed traffic to a different host, do not charge the
+  // route's primary upstreamPool with activeConnections or health outcomes.
+  const pool = rewritten ? undefined : route.upstreamPool
+
+  let connReleased = false
+  const releaseActiveConn = (): void => {
+    if (pool && !connReleased) {
+      connReleased = true
+      upstream.activeConnections = Math.max(0, upstream.activeConnections - 1)
+    }
+  }
+  if (pool)
+    upstream.activeConnections++
+
+  try {
+    const res = await proxyViaPool({
+      hostPort: targetHost,
+      method: req.method,
+      path: `${targetPath}${search}`,
+      reqHeaders: forwardReqHeaders,
+      forwardedHost,
+      forwardedProto,
+      clientIp,
+      originOverride,
+      body: forwardBody,
+      bufferedBody: scannedBuffer,
+      signal: req.signal,
+      onComplete: pool ? releaseActiveConn : undefined,
+    })
+    if (pool)
+      markSuccess(pool, upstream)
+    return await applyImgxTransform(req, pathname, search, route.imgx, res, verbose)
+  }
+  catch (err) {
+    if (isPoolBadRequestError(err)) {
+      releaseActiveConn()
+      return new Response('Bad Request', { status: 400 })
+    }
+    if (isPoolExpectationFailedError(err)) {
+      releaseActiveConn()
+      return new Response('Expectation Failed', { status: 417 })
+    }
+    if (err === TIMEOUT) {
+      releaseActiveConn()
+      debugLog('request', `Upstream timeout for ${hostname}`, verbose)
+      if (pool && !req.signal?.aborted)
+        markFailure(pool, upstream)
+      return new Response('Gateway Timeout', { status: 504 })
+    }
+    if (err === POOL_BUSY) {
+      releaseActiveConn()
+      debugLog('request', `Upstream pool saturated for ${hostname}`, verbose)
+      return new Response('Service Unavailable', { status: 503, headers: { 'retry-after': '1' } })
+    }
+    // Only defer to fetch() when the pool intentionally declined the request
+    // (FALLBACK) — never bypass framing/DoS errors (`head.malformed`, header cap).
+    if (err === FALLBACK) {
+      try {
+        const headers = new Headers(forwardReqHeaders)
+        for (const field of connectionOptions(headers.get('connection') ?? ''))
+          headers.delete(field)
+        for (const field of HOP_BY_HOP)
+          headers.delete(field)
+        headers.set('host', targetHost)
+        headers.set('x-forwarded-for', clientIp)
+        headers.set('x-real-ip', clientIp)
+        headers.set('x-forwarded-proto', forwardedProto)
+        headers.set('x-forwarded-host', forwardedHost)
+        if (originOverride !== undefined)
+          headers.set('origin', originOverride)
+
+        const timeoutMs = upstreamTimeoutMsFromEnv()
+        const signals: AbortSignal[] = []
+        if (req.signal)
+          signals.push(req.signal)
+        if (timeoutMs > 0)
+          signals.push(AbortSignal.timeout(timeoutMs))
+        const fetchSignal = signals.length > 1
+          ? AbortSignal.any(signals)
+          : signals[0]
+
+        const res = await fetch(`http://${formatUrlAuthority(targetHost)}${targetPath}${search}`, {
+          method: req.method,
+          headers,
+          body: scannedBuffer ?? forwardBody,
+          redirect: 'manual',
+          decompress: false,
+          signal: fetchSignal,
+        })
+        if (pool)
+          markSuccess(pool, upstream)
+        const forwarded = forwardFetchResponse(res)
+        const transformed = await applyImgxTransform(req, pathname, search, route.imgx, forwarded, verbose)
+        return pool ? trackStreamingActiveConn(transformed, releaseActiveConn) : transformed
+      }
+      catch (fetchErr) {
+        releaseActiveConn()
+        debugLog('request', `Proxy error for ${hostname}: ${fetchErr}`, verbose)
+        const abortedByClient = Boolean(req.signal?.aborted)
+        if (pool && !abortedByClient)
+          markFailure(pool, upstream)
+        if (fetchErr instanceof DOMException && fetchErr.name === 'TimeoutError')
+          return new Response('Gateway Timeout', { status: 504 })
+        return new Response(verbose ? `Proxy Error: ${fetchErr}` : 'Bad Gateway', { status: 502 })
+      }
+    }
+    releaseActiveConn()
+    debugLog('request', `Proxy error for ${hostname}: ${err}`, verbose)
+    const abortedByClient = Boolean(req.signal?.aborted)
+    if (pool && !abortedByClient) {
+      markFailure(pool, upstream)
+      // One-shot failover to another healthy backend for idempotent requests.
+      if (allowFailover && isIdempotentHttpMethod(req.method) && !forwardBody) {
+        const alt = selectAlternateUpstream(pool, upstream.url)
+        if (alt)
+          return dispatchHttpUpstream(ctx, alt, false)
+      }
+    }
+    return new Response(verbose ? `Proxy Error: ${err}` : 'Bad Gateway', { status: 502 })
+  }
+}
+
+export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, onNoRoute?: OnNoRoute, handlerOptions?: ProxyFetchHandlerOptions): ProxyFetchHandler {
+  const extraStripHeaders = (handlerOptions?.stripHeaders ?? [])
+    .map(h => h.trim().toLowerCase())
+    .filter(Boolean)
+
   const inner = async (req: Request, server?: ProxyServer): Promise<Response | undefined> => {
     const { pathname, search } = splitPathQuery(req.url)
+    const canonicalPathname = canonicalizeRoutePath(pathname)
     const hostname = extractHostname(req)
+    const forwardedHost = extractForwardedHost(req, hostname)
 
     let route = getRoute(hostname, pathname)
     if (!route && onNoRoute) {
@@ -575,7 +862,7 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
     // HTTP Basic auth gate — enforced before any transport so static, WebSocket,
     // and proxied responses are all protected. ACME challenges are exempt.
     if (route.auth) {
-      const challenge = enforceBasicAuth(req, pathname, route.auth)
+      const challenge = await enforceBasicAuthAsync(req, canonicalPathname, route.auth)
       if (challenge) {
         debugLog('request', `401 challenge for ${hostname}${pathname}`, verbose)
         return challenge
@@ -585,7 +872,7 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
     // Redirect route: answer with a `Location` instead of touching an upstream
     // or disk. Enforced after the auth gate but before every transport.
     if (route.redirect) {
-      const redirPath = route.stripBasePathPrefix ? stripBasePath(pathname, route.basePath) : pathname
+      const redirPath = route.stripBasePathPrefix ? stripBasePath(canonicalPathname, route.basePath) : pathname
       const location = buildRedirectLocation(route.redirect, redirPath, search)
       debugLog('request', `${route.redirect.status} redirect ${hostname}${pathname} → ${location}`, verbose)
       return new Response(null, { status: route.redirect.status, headers: { location } })
@@ -594,7 +881,7 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
     // Static file serving short-circuits everything else.
     if (route.static) {
       const strip = route.stripBasePathPrefix ?? true
-      const staticPath = strip ? stripBasePath(pathname, route.basePath) : pathname
+      const staticPath = strip ? stripBasePath(canonicalPathname, route.basePath) : pathname
       const staticRes = await serveStaticFile(staticPath, route.static, {
         mountPath: strip ? route.basePath : undefined,
         search,
@@ -603,9 +890,30 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
       return applyImgxTransform(req, pathname, search, route.imgx, staticRes, verbose)
     }
 
+    // Strip `.html` and 301 to the clean URL for GET/HEAD before picking an upstream
+    // (so 301s never mutate LB state or fail 502). Collapse leading `/\` to prevent
+    // open redirects (`/\evil.com/x.html`) and percent-encode segments safely.
+    if (route.cleanUrls && (req.method === 'GET' || req.method === 'HEAD') && /\.html$/i.test(pathname)) {
+      const cleanPath = pathname.replace(/^[\/\\]+/, '/').replace(/\.html$/i, '') || '/'
+      const encodedClean = cleanPath.split('/').map((seg) => {
+        try {
+          return encodeURIComponent(decodeURIComponent(seg))
+        }
+        catch {
+          return encodeURIComponent(seg)
+        }
+      }).join('/')
+      return new Response(null, {
+        status: 301,
+        headers: { Location: `${encodedClean}${search}` },
+      })
+    }
+
     // Deferred until we actually proxy or upgrade — skips requestIP + regex on 404/static/redirect/401.
     const clientIp = peerAddress(req, server)
     const forwardedProto: 'http' | 'https' = req.url.startsWith('http://') ? 'http' : 'https'
+    const stripForRoute = route.auth ? [...extraStripHeaders, 'authorization'] : extraStripHeaders
+    const stripSet = stripForRoute.length > 0 ? new Set(stripForRoute) : null
 
     // WebSocket upgrade: require GET + Upgrade: websocket (and Connection: upgrade if Connection is present).
     const connHeader = req.headers.get('connection')
@@ -618,26 +926,48 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
       if (!server || !wsUpstream)
         return new Response('WebSocket upgrade not supported here', { status: 400 })
 
-      const { targetHost, targetPath } = resolveTarget(pathname, route, wsUpstream, verbose)
-      const targetUrl = `ws://${targetHost}${targetPath}${search}`
+      const { targetHost, targetPath, rewritten } = resolveTarget(pathname, canonicalPathname, route, wsUpstream, verbose)
+      const targetUrl = `ws://${formatUrlAuthority(targetHost)}${targetPath}${search}`
+
+      const rawProtoHeader = req.headers.get('sec-websocket-protocol') ?? ''
+      const protocols = rawProtoHeader
+        .split(',')
+        .map(p => p.trim())
+        .filter(p => /^[!#$%&\x27*+.^_\x60|~0-9A-Za-z-]+$/.test(p))
 
       const connScoped = connHeader ? new Set(connectionOptions(connHeader)) : null
       const forwardHeaders: Record<string, string> = {}
       for (const [k, v] of req.headers) {
         const lower = k.toLowerCase()
-        if (!HOP_BY_HOP.has(lower) && !connScoped?.has(lower) && lower !== 'host')
+        if (
+          !HOP_BY_HOP.has(lower)
+          && !connScoped?.has(lower)
+          && lower !== 'host'
+          && lower !== 'sec-websocket-protocol'
+          && !stripSet?.has(lower)
+        ) {
           forwardHeaders[k] = v
+        }
       }
       forwardHeaders.host = targetHost
       forwardHeaders['x-forwarded-for'] = clientIp
       forwardHeaders['x-real-ip'] = clientIp
       forwardHeaders['x-forwarded-proto'] = forwardedProto
-      forwardHeaders['x-forwarded-host'] = hostname
+      forwardHeaders['x-forwarded-host'] = forwardedHost
       if (route.changeOrigin)
-        forwardHeaders.origin = `http://${targetHost}`
+        forwardHeaders.origin = `http://${formatUrlAuthority(targetHost)}`
 
-      const data: WsData = { targetUrl, forwardHeaders, pool: route.upstreamPool, upstreamState: wsUpstream }
-      const ok = server.upgrade(req, { data })
+      const data: WsData = {
+        targetUrl,
+        forwardHeaders,
+        protocols: protocols.length > 0 ? protocols : undefined,
+        pool: rewritten ? undefined : route.upstreamPool,
+        upstreamState: rewritten ? undefined : wsUpstream,
+      }
+      const upgradeHeaders = protocols.length > 0
+        ? { 'sec-websocket-protocol': protocols[0]! }
+        : undefined
+      const ok = server.upgrade(req, upgradeHeaders ? { data, headers: upgradeHeaders } : { data })
       if (ok) {
         debugLog('ws', `upgraded ${hostname}${targetPath} → ${targetUrl}`, verbose)
         return undefined
@@ -645,27 +975,13 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
       return new Response('WebSocket upgrade failed', { status: 400 })
     }
 
-    const upstream = pickUpstream(route)
-    if (!upstream) {
+    const initialUpstream = pickUpstream(route)
+    if (!initialUpstream)
       return new Response(`No upstream configured for ${hostname}`, { status: 502 })
-    }
-
-    // Strip `.html` and 301 to the clean URL for GET/HEAD only; collapse leading
-    // slashes so `//evil.com/x.html` can never become a protocol-relative open redirect.
-    if (route.cleanUrls && (req.method === 'GET' || req.method === 'HEAD') && /\.html$/i.test(pathname)) {
-      const cleanPath = pathname.replace(/^\/+/, '/').replace(/\.html$/i, '') || '/'
-      return new Response(null, {
-        status: 301,
-        headers: { Location: `${cleanPath}${search}` },
-      })
-    }
-
-    const { targetHost, targetPath } = resolveTarget(pathname, route, upstream, verbose)
-    const originOverride = route.changeOrigin ? `http://${targetHost}` : undefined
 
     const hasBody = req.body != null && req.method !== 'GET' && req.method !== 'HEAD'
-
-    let forwardBody: ReadableStream<Uint8Array> | null = req.body
+    // Never forward a body on GET/HEAD (prevents unscanned GET-with-body bypass).
+    let forwardBody: ReadableStream<Uint8Array> | null = hasBody ? req.body : null
     let scannedBuffer: Uint8Array | undefined
     if (route.scan && hasBody) {
       const scanOutcome = await scanRequestBody(req, route.scan, verbose)
@@ -675,106 +991,23 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
       scannedBuffer = scanOutcome.buffered
     }
 
-    const pool = route.upstreamPool
-    let connReleased = false
-    const releaseActiveConn = (): void => {
-      if (pool && !connReleased) {
-        connReleased = true
-        upstream.activeConnections = Math.max(0, upstream.activeConnections - 1)
-      }
-    }
-    if (pool)
-      upstream.activeConnections++
+    const forwardReqHeaders = headersWithoutProxySecrets(req.headers, stripForRoute)
 
-    try {
-      const res = await proxyViaPool({
-        hostPort: targetHost,
-        method: req.method,
-        path: `${targetPath}${search}`,
-        reqHeaders: req.headers,
-        forwardedHost: hostname,
-        forwardedProto,
-        clientIp,
-        originOverride,
-        body: forwardBody,
-        bufferedBody: scannedBuffer,
-        signal: req.signal,
-      })
-      if (pool)
-        markSuccess(pool, upstream)
-      const transformed = await applyImgxTransform(req, pathname, search, route.imgx, res, verbose)
-      return pool ? trackStreamingActiveConn(transformed, releaseActiveConn) : transformed
-    }
-    catch (err) {
-      if (err === TIMEOUT) {
-        releaseActiveConn()
-        debugLog('request', `Upstream timeout for ${hostname}`, verbose)
-        if (pool)
-          markFailure(pool, upstream)
-        return new Response('Gateway Timeout', { status: 504 })
-      }
-      if (err === POOL_BUSY) {
-        releaseActiveConn()
-        debugLog('request', `Upstream pool saturated for ${hostname}`, verbose)
-        return new Response('Service Unavailable', { status: 503, headers: { 'retry-after': '1' } })
-      }
-      // Only defer to fetch() when the pool intentionally declined the request
-      // (FALLBACK) — never bypass framing/DoS errors (`head.malformed`, header cap).
-      if (err === FALLBACK) {
-        try {
-          const headers = new Headers(req.headers)
-          for (const field of connectionOptions(headers.get('connection') ?? ''))
-            headers.delete(field)
-          for (const field of HOP_BY_HOP)
-            headers.delete(field)
-          headers.set('host', targetHost)
-          headers.set('x-forwarded-for', clientIp)
-          headers.set('x-real-ip', clientIp)
-          headers.set('x-forwarded-proto', forwardedProto)
-          headers.set('x-forwarded-host', hostname)
-          if (originOverride !== undefined)
-            headers.set('origin', originOverride)
-
-          const timeoutMs = upstreamTimeoutMsFromEnv()
-          const signals: AbortSignal[] = []
-          if (req.signal)
-            signals.push(req.signal)
-          if (timeoutMs > 0)
-            signals.push(AbortSignal.timeout(timeoutMs))
-          const fetchSignal = signals.length > 1
-            ? AbortSignal.any(signals)
-            : signals[0]
-
-          const res = await fetch(`http://${targetHost}${targetPath}${search}`, {
-            method: req.method,
-            headers,
-            body: scannedBuffer ?? forwardBody,
-            redirect: 'manual',
-            decompress: false,
-            signal: fetchSignal,
-          })
-          if (pool)
-            markSuccess(pool, upstream)
-          const forwarded = forwardFetchResponse(res)
-          const transformed = await applyImgxTransform(req, pathname, search, route.imgx, forwarded, verbose)
-          return pool ? trackStreamingActiveConn(transformed, releaseActiveConn) : transformed
-        }
-        catch (fetchErr) {
-          releaseActiveConn()
-          debugLog('request', `Proxy error for ${hostname}: ${fetchErr}`, verbose)
-          if (pool)
-            markFailure(pool, upstream)
-          if (fetchErr instanceof DOMException && fetchErr.name === 'TimeoutError')
-            return new Response('Gateway Timeout', { status: 504 })
-          return new Response(verbose ? `Proxy Error: ${fetchErr}` : 'Bad Gateway', { status: 502 })
-        }
-      }
-      releaseActiveConn()
-      debugLog('request', `Proxy error for ${hostname}: ${err}`, verbose)
-      if (pool)
-        markFailure(pool, upstream)
-      return new Response(verbose ? `Proxy Error: ${err}` : 'Bad Gateway', { status: 502 })
-    }
+    return dispatchHttpUpstream({
+      req,
+      route,
+      pathname,
+      canonicalPathname,
+      search,
+      hostname,
+      forwardedHost,
+      forwardedProto,
+      clientIp,
+      forwardReqHeaders,
+      forwardBody,
+      scannedBuffer,
+      verbose,
+    }, initialUpstream, true)
   }
 
   // A reverse proxy must never drop a connection on an unexpected throw: an
@@ -817,11 +1050,14 @@ export function createProxyWebSocketHandler(verbose?: boolean) {
 
   return {
     open(ws: ServerWebSocket<WsData>): void {
-      const { targetUrl, forwardHeaders, pool, upstreamState } = ws.data
+      const { targetUrl, forwardHeaders, protocols, pool, upstreamState } = ws.data
       let upstream: WebSocket
       try {
-        type BunWebSocketCtor = new (_url: string | URL, _options?: { headers?: Record<string, string> }) => WebSocket
-        upstream = new (WebSocket as unknown as BunWebSocketCtor)(targetUrl, { headers: forwardHeaders })
+        type BunWebSocketCtor = new (_url: string | URL, _options?: { headers?: Record<string, string>, protocols?: string[] }) => WebSocket
+        const wsOpts: { headers: Record<string, string>, protocols?: string[] } = { headers: forwardHeaders }
+        if (protocols && protocols.length > 0)
+          wsOpts.protocols = protocols
+        upstream = new (WebSocket as unknown as BunWebSocketCtor)(targetUrl, wsOpts)
       }
       catch (err) {
         debugLog('ws', `failed to open upstream ${targetUrl}: ${err}`, verbose)
@@ -882,7 +1118,18 @@ export function createProxyWebSocketHandler(verbose?: boolean) {
       })
       upstream.addEventListener('message', (ev: MessageEvent) => {
         try {
-          ws.send(ev.data as string | ArrayBuffer)
+          const data = ev.data as string | ArrayBuffer
+          const size = typeof data === 'string' ? Buffer.byteLength(data) : data.byteLength
+          const buffered = typeof ws.getBufferedAmount === 'function' ? ws.getBufferedAmount() : 0
+          if (buffered + size > maxPendingBytes) {
+            debugLog('ws', `client send buffer would exceed ${maxPendingBytes}B; closing socket`, verbose)
+            releaseWsState(st)
+            state.delete(ws)
+            safeCloseClientWs(ws, 1009, 'backpressure limit')
+            safeCloseUpstreamWs(upstream, 1011, 'client backpressure overflow')
+            return
+          }
+          ws.send(data)
         }
         catch { /* client socket already closing */ }
       })
@@ -893,7 +1140,8 @@ export function createProxyWebSocketHandler(verbose?: boolean) {
       })
       upstream.addEventListener('error', () => {
         debugLog('ws', `upstream error for ${targetUrl}`, verbose)
-        if (!st.upstreamOpen && st.pool && st.upstreamState)
+        // Skip markFailure if client already closed the socket (st.released === true).
+        if (!st.released && !st.upstreamOpen && st.pool && st.upstreamState)
           markFailure(st.pool, st.upstreamState)
         releaseWsState(st)
         state.delete(ws)
@@ -906,8 +1154,17 @@ export function createProxyWebSocketHandler(verbose?: boolean) {
       if (!st)
         return
       const frame = typeof message === 'string' ? message : new Uint8Array(message)
+      const size = typeof frame === 'string' ? Buffer.byteLength(frame) : frame.byteLength
       if (st.upstreamOpen) {
         if (st.upstream.readyState === WebSocket.OPEN) {
+          if (st.upstream.bufferedAmount + size > maxPendingBytes) {
+            debugLog('ws', `upstream send buffer would exceed ${maxPendingBytes}B; closing socket`, verbose)
+            releaseWsState(st)
+            state.delete(ws)
+            safeCloseClientWs(ws, 1009, 'backpressure limit')
+            safeCloseUpstreamWs(st.upstream, 1011, 'upstream backpressure overflow')
+            return
+          }
           try {
             st.upstream.send(frame)
           }
@@ -919,7 +1176,6 @@ export function createProxyWebSocketHandler(verbose?: boolean) {
         }
         return
       }
-      const size = typeof frame === 'string' ? Buffer.byteLength(frame) : frame.byteLength
       if (st.pendingBytes + size > maxPendingBytes) {
         debugLog('ws', `pending buffer would exceed ${maxPendingBytes}B before upstream open; closing socket`, verbose)
         releaseWsState(st)
