@@ -61,16 +61,18 @@ export async function waitForPort(port: number, host: string = HOST, timeoutMs =
 
 /** Whether a CLI binary is resolvable on PATH (used to skip missing proxies). */
 export function hasBinary(bin: string): boolean {
-  const which = Bun.spawnSync(['sh', '-c', `command -v ${bin}`])
-  return which.exitCode === 0
+  return Bun.which(bin) !== null
 }
 
-/** Spawn a long-running child process with stdio captured for diagnostics. */
-export function spawnProc(cmd: string[], opts: { cwd?: string } = {}): Subprocess {
+/** Spawn a long-running child process without unread pipe deadlocks by default. */
+export function spawnProc(
+  cmd: string[],
+  opts: { cwd?: string, stdout?: 'ignore' | 'pipe', stderr?: 'ignore' | 'pipe' } = {},
+): Subprocess {
   return Bun.spawn(cmd, {
     cwd: opts.cwd,
-    stdout: 'pipe',
-    stderr: 'pipe',
+    stdout: opts.stdout ?? 'ignore',
+    stderr: opts.stderr ?? 'ignore',
     stdin: 'ignore',
   })
 }

@@ -33,9 +33,15 @@ export interface TargetOptions {
 async function startCluster(name: string, mode: 'rpx' | 'bun', origin: Origin, n: number): Promise<BenchTarget> {
   const port = await freePort()
   const procs: Subprocess[] = []
-  for (let i = 0; i < n; i++)
-    procs.push(Bun.spawn(['bun', WORKER, mode, String(port), origin.host], { stdout: 'ignore', stderr: 'pipe', stdin: 'ignore' }))
-  await waitForPort(port)
+  try {
+    for (let i = 0; i < n; i++)
+      procs.push(Bun.spawn(['bun', WORKER, mode, String(port), origin.host], { stdout: 'ignore', stderr: 'ignore', stdin: 'ignore' }))
+    await waitForPort(port)
+  }
+  catch (err) {
+    await Promise.all(procs.map(p => killProc(p)))
+    throw err
+  }
   return {
     name,
     url: `http://${HOST}:${port}`,
@@ -65,9 +71,11 @@ export async function startZig(origin: Origin, cores = 1): Promise<BenchTarget |
   const src = path.join(import.meta.dir, '..', 'dataplane', 'src', 'main.zig')
   if (!fs.existsSync(src))
     return null
-  const bin = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rpx-dp-')), 'rpx-dataplane')
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rpx-dp-'))
+  const bin = path.join(tmpDir, 'rpx-dataplane')
   const build = Bun.spawnSync(['zig', 'build-exe', src, '-O', 'ReleaseFast', `-femit-bin=${bin}`], { stderr: 'pipe' })
   if (build.exitCode !== 0) {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
     const first = (build.stderr ? build.stderr.toString() : '').split('\n').find(Boolean) ?? 'build failed'
     throw new Error(`zig dataplane build failed (${first}) — build/run on Linux`)
   }
@@ -76,13 +84,23 @@ export async function startZig(origin: Origin, cores = 1): Promise<BenchTarget |
   const upHost = origin.host.slice(0, idx)
   const upPort = origin.host.slice(idx + 1)
   const procs: Subprocess[] = []
-  for (let i = 0; i < cores; i++)
-    procs.push(Bun.spawn([bin, String(port), upHost, upPort], { stdout: 'ignore', stderr: 'pipe', stdin: 'ignore' }))
-  await waitForPort(port)
+  try {
+    for (let i = 0; i < cores; i++)
+      procs.push(Bun.spawn([bin, String(port), upHost, upPort], { stdout: 'ignore', stderr: 'ignore', stdin: 'ignore' }))
+    await waitForPort(port)
+  }
+  catch (err) {
+    await Promise.all(procs.map(p => killProc(p)))
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+    throw err
+  }
   return {
     name: 'zig',
     url: `http://${HOST}:${port}`,
-    stop: async () => { await Promise.all(procs.map(p => killProc(p))) },
+    stop: async () => {
+      await Promise.all(procs.map(p => killProc(p)))
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    },
   }
 }
 
@@ -107,11 +125,18 @@ export async function startCaddy(origin: Origin, cores?: number): Promise<BenchT
   const env = cores ? { ...process.env, GOMAXPROCS: String(cores) } : process.env
   const proc: Subprocess = Bun.spawn(['caddy', 'run', '--config', cfgPath, '--adapter', 'caddyfile'], {
     env,
-    stdout: 'pipe',
-    stderr: 'pipe',
+    stdout: 'ignore',
+    stderr: 'ignore',
     stdin: 'ignore',
   })
-  await waitForPort(port)
+  try {
+    await waitForPort(port)
+  }
+  catch (err) {
+    await killProc(proc)
+    fs.rmSync(dir, { recursive: true, force: true })
+    throw err
+  }
   return {
     name: 'caddy',
     url: `http://${HOST}:${port}`,
@@ -159,15 +184,15 @@ http {
 }
 `.trimStart())
 
-  const proc: Subprocess = spawnProc(['nginx', '-p', dir, '-c', cfgPath])
+  const proc: Subprocess = spawnProc(['nginx', '-p', dir, '-c', cfgPath], { stdout: 'ignore', stderr: 'ignore' })
   try {
     await waitForPort(port)
   }
   catch (err) {
-    const stderr = proc.stderr ? await new Response(proc.stderr as any).text() : ''
     await killProc(proc)
+    const errLog = fs.existsSync(path.join(dir, 'logs/error.log')) ? fs.readFileSync(path.join(dir, 'logs/error.log'), 'utf8').trim() : ''
     fs.rmSync(dir, { recursive: true, force: true })
-    throw new Error(`nginx failed to start: ${stderr || (err as Error).message}`)
+    throw new Error(`nginx failed to start: ${errLog || (err as Error).message}`)
   }
   return {
     name: 'nginx',

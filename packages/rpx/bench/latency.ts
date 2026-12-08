@@ -17,6 +17,8 @@ export async function runLatency(targets: BenchTarget[], reqPath: string): Promi
       bench(target.name, async () => {
         const res = await fetch(url)
         await res.arrayBuffer()
+        if (!res.ok)
+          throw new Error(`${target.name} returned HTTP ${res.status}`)
       })
     }
   })

@@ -42,8 +42,13 @@ async function ohaRun(target: BenchTarget, opts: ThroughputOptions): Promise<Thr
     url,
   ], { stdout: 'pipe', stderr: 'pipe' })
 
-  const out = await new Response(proc.stdout).text()
-  await proc.exited
+  const [out, errOut, exitCode] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ])
+  if (exitCode !== 0)
+    throw new Error(`oha failed for ${target.name} (exit ${exitCode}): ${errOut.trim() || out.trim()}`)
   const json = JSON.parse(out)
   const codes: Record<string, number> = json.statusCodeDistribution ?? {}
   const errors = Object.entries(codes)
@@ -74,7 +79,7 @@ async function builtinRun(target: BenchTarget, opts: ThroughputOptions): Promise
       issued++
       const t0 = Bun.nanoseconds()
       try {
-        const res = await fetch(url)
+        const res = await fetch(url, opts.keepalive === false ? { headers: { connection: 'close' } } : undefined)
         await res.arrayBuffer()
         if (res.status >= 300)
           errors++

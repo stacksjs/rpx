@@ -60,11 +60,37 @@ async function main(): Promise<void> {
   const origin = await startOrigin(originPort)
   console.log(`origin listening on ${origin.url}`)
 
-  const targets: BenchTarget[] = await startAllTargets(origin, { cores })
-  console.log(`targets: ${targets.map(t => t.name).join(', ')}`)
+  let targets: BenchTarget[] = []
+  let cleaningUp = false
+  const teardown = async () => {
+    if (cleaningUp)
+      return
+    cleaningUp = true
+    for (const t of targets) {
+      try {
+        await t.stop()
+      }
+      catch { /* best-effort */ }
+    }
+    try {
+      await origin.stop()
+    }
+    catch { /* best-effort */ }
+  }
+
+  const onSignal = (sig: NodeJS.Signals) => {
+    void teardown().finally(() => {
+      process.exit(sig === 'SIGINT' ? 130 : 143)
+    })
+  }
+  process.once('SIGINT', onSignal)
+  process.once('SIGTERM', onSignal)
 
   let thr: ThroughputResult[] = []
   try {
+    targets = await startAllTargets(origin, { cores })
+    console.log(`targets: ${targets.map(t => t.name).join(', ')}`)
+
     if (!onlyThroughput)
       await runLatency(targets, reqPath)
     if (!onlyLatency)
@@ -72,9 +98,9 @@ async function main(): Promise<void> {
     printSummary(thr)
   }
   finally {
-    for (const t of targets)
-      await t.stop()
-    origin.stop()
+    process.removeListener('SIGINT', onSignal)
+    process.removeListener('SIGTERM', onSignal)
+    await teardown()
   }
 
   // Bun keeps the loop alive on lingering fetch keep-alive sockets; force exit.
