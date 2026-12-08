@@ -118,7 +118,7 @@ jobs:
     if: ${{ needs.determine-jobs.outputs.run_check == 'true' }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6.0.2
+        uses: actions/checkout@v7.0.1
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           fetch-depth: 0
@@ -167,7 +167,7 @@ jobs:
     if: ${{ needs.determine-jobs.outputs.run_update == 'true' }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6.0.2
+        uses: actions/checkout@v7.0.1
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           fetch-depth: 0
@@ -230,7 +230,7 @@ jobs:
     if: ${{ needs.determine-jobs.outputs.run_dashboard == 'true' && always() }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6.0.2
+        uses: actions/checkout@v7.0.1
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
 
