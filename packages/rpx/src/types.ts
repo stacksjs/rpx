@@ -556,7 +556,14 @@ export type SharedProxyOptions = Partial<SharedProxyConfig>
 export interface SingleProxyConfig extends BaseProxyConfig, SharedProxyConfig {}
 
 export interface MultiProxyConfig extends SharedProxyConfig {
-  proxies: Array<BaseProxyConfig & { cleanUrls: boolean, pathRewrites?: PathRewrite[], imgx?: boolean | ImgxOptions, scan?: boolean | import('./scan').ScanOptions }>
+  proxies: Array<BaseProxyConfig & {
+    cleanUrls?: boolean
+    changeOrigin?: boolean
+    hostsManagement?: boolean
+    pathRewrites?: PathRewrite[]
+    imgx?: boolean | ImgxOptions
+    scan?: boolean | import('./scan').ScanOptions
+  }>
 }
 
 export type ProxyConfig = SingleProxyConfig
@@ -597,8 +604,9 @@ export interface ProxySetupOptions extends Omit<ProxyOption, 'from'> {
 
 export interface PortManager {
   usedPorts: Set<number>
-  getNextAvailablePort: (startPort: number, verifyClaim?: boolean) => Promise<number>
+  getNextAvailablePort: (startPort: number, verifyClaim?: boolean, hostnameOverride?: string) => Promise<number>
   releasePort?: (port: number) => void
+  clear?: () => void
 }
 
 export type { TlsConfig, TlsOption }

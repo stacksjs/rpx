@@ -14,6 +14,19 @@ export interface ManagedProcess {
 
 function signalProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
   const pid = child.pid
+  if (process.platform === 'win32' && typeof pid === 'number' && pid > 0) {
+    try {
+      const taskkill = spawn('taskkill', ['/T', '/F', '/PID', String(pid)], {
+        stdio: 'ignore',
+        windowsHide: true,
+      })
+      taskkill.unref()
+      return
+    }
+    catch {
+      // Fall through to direct kill.
+    }
+  }
   if (process.platform !== 'win32' && typeof pid === 'number' && pid > 0) {
     try {
       process.kill(-pid, signal)
@@ -31,9 +44,22 @@ function signalProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
   }
 }
 
+function isProcessGroupAlive(pid: number | undefined): boolean {
+  if (process.platform === 'win32' || typeof pid !== 'number' || pid <= 0)
+    return false
+  try {
+    process.kill(-pid, 0)
+    return true
+  }
+  catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+
 export class ProcessManager {
   private processes: Map<string, ManagedProcess> = new Map()
   private isShuttingDown = false
+  private shutdownPromise: Promise<void> | null = null
 
   async startProcess(id: string, options: StartOptions, verbose?: boolean): Promise<void> {
     if (this.processes.has(id)) {
@@ -142,8 +168,11 @@ export class ProcessManager {
       return
     }
 
-    // If the child has already exited, never hang waiting for a future 'exit' event.
+    // If the direct child exited early, still reap any surviving grandchildren
+    // in its process group before removing the entry.
     if (child.exitCode !== null || child.signalCode !== null) {
+      if (isProcessGroupAlive(child.pid))
+        signalProcessGroup(child, 'SIGKILL')
       this.processes.delete(id)
       return
     }
@@ -159,6 +188,10 @@ export class ProcessManager {
         done = true
         clearTimeout(killTimer)
         clearTimeout(hardTimer)
+        // If the shell parent exited quickly after SIGTERM while grandchildren
+        // remain alive in the process group, ensure the group is reaped cleanly.
+        if (isProcessGroupAlive(child.pid))
+          signalProcessGroup(child, 'SIGKILL')
         if (this.processes.get(id)?.process === child)
           this.processes.delete(id)
         debugLog('start', `Process ${id} stopped`, verbose)
@@ -170,10 +203,15 @@ export class ProcessManager {
           debugLog('start', `Force killing process ${id}`, verbose)
           signalProcessGroup(child, 'SIGKILL')
         }
+        else if (isProcessGroupAlive(child.pid)) {
+          signalProcessGroup(child, 'SIGKILL')
+        }
       }, 3000)
 
       const hardTimer = setTimeout(() => {
         debugLog('start', `Timed out waiting for process ${id} exit`, verbose)
+        if (isProcessGroupAlive(child.pid))
+          signalProcessGroup(child, 'SIGKILL')
         finish()
       }, 5000)
 
@@ -190,23 +228,31 @@ export class ProcessManager {
   }
 
   async stopAll(verbose?: boolean): Promise<void> {
-    if (this.isShuttingDown) {
-      debugLog('start', 'Already shutting down, skipping duplicate stopAll call', verbose)
-      return
+    if (this.shutdownPromise) {
+      debugLog('start', 'Already shutting down, awaiting in-flight stopAll', verbose)
+      return this.shutdownPromise
     }
 
     this.isShuttingDown = true
     debugLog('start', 'Stopping all processes', verbose)
 
-    const promises = Array.from(this.processes.keys()).map(id =>
-      this.stopProcess(id, verbose).catch((err) => {
-        log.error(`Failed to stop process ${id}:`, err)
-      }),
-    )
+    this.shutdownPromise = (async () => {
+      try {
+        const promises = Array.from(this.processes.keys()).map(id =>
+          this.stopProcess(id, verbose).catch((err) => {
+            log.error(`Failed to stop process ${id}:`, err)
+          }),
+        )
+        await Promise.allSettled(promises)
+        this.processes.clear()
+      }
+      finally {
+        this.isShuttingDown = false
+        this.shutdownPromise = null
+      }
+    })()
 
-    await Promise.allSettled(promises)
-    this.processes.clear()
-    this.isShuttingDown = false
+    return this.shutdownPromise
   }
 
   isRunning(id: string): boolean {
