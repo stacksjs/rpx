@@ -553,27 +553,28 @@ function resolveOutputFormat(t: ImgxTransform, sourceFormat: string, accept: str
   return OUTPUT_FORMATS.has(normalized) ? normalized as OutputFormat : 'png'
 }
 
+/** Maximum decoded/output pixel count (25 MP) to prevent upscale/rotate OOM. */
+const MAX_OUTPUT_PIXELS = 25_000_000
+/** Maximum simultaneous image transforms before gracefully passing through. */
+const MAX_CONCURRENT_TRANSFORMS = 4
+let activeTransforms = 0
+
 /** In-flight single-flight transform deduplication keyed by cacheKey. */
 const inFlightTransforms = new Map<string, Promise<{ bytes: Uint8Array, contentType: string }>>()
 
 /** Serialize the parts of a transform that affect output bytes into a cache key. */
-function transformKey(t: ImgxTransform, outputFormat: OutputFormat, quality: number): string {
+function transformKey(t: ImgxTransform, outputFormat: OutputFormat, quality: number, imgx: ResolvedImgxOptions): string {
   return [
     t.width, t.height, t.fit, t.position, t.aspectRatio, t.dpr,
+    imgx.maxWidth, imgx.maxHeight,
     outputFormat, quality, t.lossless,
     t.blur, t.sharpen, t.grayscale, t.brightness, t.saturation, t.hue,
-    t.tint && `${t.tint.r}.${t.tint.g}.${t.tint.b}`,
+    t.tint && `${t.tint.r}.${t.tint.g}.${t.tint.b}.${t.tint.a ?? 255}`,
     t.rotate, t.flip, t.flop,
     t.background && `${t.background.r}.${t.background.g}.${t.background.b}.${t.background.a ?? 255}`,
   ].join('|')
 }
 
-/**
- * Post-upstream hook: given the request context and the upstream response,
- * return either the transformed image response or the original response
- * untouched. This must never throw — every failure path degrades to the
- * original bytes.
- */
 export async function applyImgxTransform(
   req: Request,
   pathname: string,
@@ -583,6 +584,11 @@ export async function applyImgxTransform(
   verbose?: boolean,
 ): Promise<Response> {
   if (!imgx || req.method !== 'GET' || res.status !== 200 || res.headers.has('content-range') || res.headers.has('content-encoding'))
+    return res
+
+  // RFC 9111 §5.2.2.6: respect `Cache-Control: no-transform` on origin responses.
+  const cacheControl = res.headers.get('cache-control')
+  if (cacheControl && /(?:^|,)\s*no-transform(?:\s*=|\s*,|\s*$)/i.test(cacheControl))
     return res
 
   const transform = parseImgxParams(search)
@@ -632,7 +638,7 @@ export async function applyImgxTransform(
 
     const outputFormat = resolveOutputFormat(transform, sourceFormat, req.headers.get('accept'))
     const quality = transform.quality ?? imgx.quality
-    const cacheKey = `${pathname}|${transformKey(transform, outputFormat, quality)}|${Bun.hash(bytes).toString(36)}`
+    const cacheKey = `${pathname}|${transformKey(transform, outputFormat, quality, imgx)}|${Bun.hash(bytes).toString(36)}`
 
     const cached = imgx.cache?.get(cacheKey)
     if (cached) {
@@ -642,27 +648,57 @@ export async function applyImgxTransform(
 
     let pending = inFlightTransforms.get(cacheKey)
     if (!pending) {
+      if (activeTransforms >= MAX_CONCURRENT_TRANSFORMS) {
+        debugLog('imgx', `skipping ${pathname}: transform concurrency limit reached (${MAX_CONCURRENT_TRANSFORMS})`, verbose)
+        return passthrough()
+      }
+      activeTransforms++
       pending = (async () => {
         let img = await mod.decode(bytes)
         if (img.width * img.height > MAX_INPUT_PIXELS)
           throw new Error(`decoded image ${img.width}x${img.height} exceeds max input pixels`)
 
+        // For non-right-angle rotations that would expand a large image past
+        // MAX_OUTPUT_PIXELS, check bounds before rotating.
+        const isArbitraryAngle = Boolean(transform.rotate && transform.rotate % 90 !== 0)
+        if (transform.rotate && isArbitraryAngle) {
+          const prePlan = planResize(img.width, img.height, transform, imgx)
+          if (prePlan && prePlan.width * prePlan.height < img.width * img.height && prePlan.width * prePlan.height <= MAX_OUTPUT_PIXELS) {
+            img = mod.resize(img, {
+              width: prePlan.width,
+              height: prePlan.height,
+              fit: prePlan.fit,
+              position: transform.position,
+              background: transform.background ?? { r: 255, g: 255, b: 255 },
+            })
+          }
+          const diag = Math.ceil(Math.hypot(img.width, img.height))
+          if (diag * diag > MAX_OUTPUT_PIXELS)
+            throw new Error(`rotated image ~${diag}x${diag} would exceed max output pixels`)
+        }
+
         if (transform.rotate)
           img = mod.rotate(img, transform.rotate, transform.background ? { background: transform.background } : {})
+        if (img.width * img.height > MAX_OUTPUT_PIXELS)
+          throw new Error(`rotated image ${img.width}x${img.height} exceeds max output pixels`)
         if (transform.flip)
           img = mod.flip(img)
         if (transform.flop)
           img = mod.flop(img)
 
         const plan = planResize(img.width, img.height, transform, imgx)
-        if (plan && (plan.width !== img.width || plan.height !== img.height || plan.fit !== 'fill')) {
-          img = mod.resize(img, {
-            width: plan.width,
-            height: plan.height,
-            fit: plan.fit,
-            position: transform.position,
-            background: transform.background ?? { r: 255, g: 255, b: 255 },
-          })
+        if (plan) {
+          if (plan.width * plan.height > MAX_OUTPUT_PIXELS)
+            throw new Error(`output image ${plan.width}x${plan.height} exceeds max output pixels`)
+          if (plan.width !== img.width || plan.height !== img.height || plan.fit !== 'fill') {
+            img = mod.resize(img, {
+              width: plan.width,
+              height: plan.height,
+              fit: plan.fit,
+              position: transform.position,
+              background: transform.background ?? { r: 255, g: 255, b: 255 },
+            })
+          }
         }
 
         if (transform.blur)
@@ -690,6 +726,7 @@ export async function applyImgxTransform(
         imgx.cache?.set(cacheKey, { bytes: outBytes, contentType: outContentType })
         return { bytes: outBytes, contentType: outContentType }
       })().finally(() => {
+        activeTransforms = Math.max(0, activeTransforms - 1)
         inFlightTransforms.delete(cacheKey)
       })
       inFlightTransforms.set(cacheKey, pending)

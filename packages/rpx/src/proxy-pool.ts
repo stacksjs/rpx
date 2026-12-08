@@ -189,6 +189,7 @@ const STRIP_REQUEST = new Set([
   'proxy-connection',
   'proxy-authenticate',
   'proxy-authorization',
+  'expect',
   'te',
   'trailer',
   'transfer-encoding',
@@ -214,6 +215,52 @@ const MAX_INTERIM_RESPONSES = 8
 /** Threshold up to which request head + body are coalesced into one write buffer. */
 const COALESCE_REQ_BODY_LIMIT = 16_384
 const HEADER_CRLF_OR_NUL = /[\r\n\0]/
+// eslint-disable-next-line no-control-regex
+const REQUEST_LINE_UNSAFE = /[\s\x00-\x1F\x7F]/
+const RFC_HEADER_NAME_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/
+const DEFAULT_CONN_MAX_LIFETIME_MS = 5 * 60 * 1000
+
+/** Client-caused 400 error from the pool (must not penalize upstream health). */
+export class PoolBadRequestError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'PoolBadRequestError'
+  }
+}
+
+/** Client-caused 417 Expectation Failed error from the pool. */
+export class PoolExpectationFailedError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'PoolExpectationFailedError'
+  }
+}
+
+export function isPoolBadRequestError(err: unknown): boolean {
+  return err instanceof PoolBadRequestError
+}
+
+export function isPoolExpectationFailedError(err: unknown): boolean {
+  return err instanceof PoolExpectationFailedError
+}
+
+function connMaxLifetimeMs(): number {
+  const raw = process.env.RPX_CONN_MAX_LIFETIME_MS
+  if (raw === undefined || raw === '')
+    return DEFAULT_CONN_MAX_LIFETIME_MS
+  const n = Number(raw)
+  return Number.isFinite(n) && n >= 0 ? n : DEFAULT_CONN_MAX_LIFETIME_MS
+}
+
+function formatHostHeaderValue(hostPort: string): string {
+  if (!hostPort.startsWith('[')) {
+    const first = hostPort.indexOf(':')
+    const last = hostPort.lastIndexOf(':')
+    if (first !== -1 && first !== last)
+      return `[${hostPort}]`
+  }
+  return hostPort
+}
 
 /** Parse `host:port`, `[::1]:port`, `[::1]`, or `host` into `{ host, port }`. */
 function parseHostPort(hostPort: string): { host: string, port: number } {
@@ -258,6 +305,10 @@ class Conn {
   fresh = true
   /** Set when the socket's inactivity timeout fired — surfaces as a 504, not a 502. */
   timedOut = false
+  /** Monotonic ms when this connection was created (for maxLifetimeMs rotation). */
+  readonly createdAt = performance.now()
+  /** Jittered monotonic expiry timestamp (0 = no max lifetime). */
+  maxLifetimeAt = 0
   /** Monotonic ms when this connection was last returned to the idle set (for sweeping). */
   idleSince = 0
   /** When set, push() routes body bytes here (streaming a content-length body). */
@@ -540,9 +591,23 @@ class UpstreamPool {
   private readonly inUse = new Set<Conn>()
   /** Per-request upstream inactivity bound in ms; `0` disables (see {@link upstreamTimeoutSeconds}). */
   readonly upstreamTimeoutMs = upstreamTimeoutSeconds() * 1000
+  /** Max connection lifetime in ms before retiring sockets to re-resolve DNS (`0` disables). */
+  private readonly maxLifetimeMs = connMaxLifetimeMs()
 
   constructor(private host: string, private port: number, private maxTotal: number, private readonly key: string = '') {
     this.maxWaiters = maxQueued(maxTotal)
+  }
+
+  private stampLifetime(conn: Conn): void {
+    if (this.maxLifetimeMs > 0) {
+      // ±10% jitter avoids synchronized connection-retirement storms.
+      const jitter = 0.9 + Math.random() * 0.2
+      conn.maxLifetimeAt = conn.createdAt + this.maxLifetimeMs * jitter
+    }
+  }
+
+  private isExpired(conn: Conn, now = performance.now()): boolean {
+    return conn.maxLifetimeAt > 0 && now >= conn.maxLifetimeAt
   }
 
   private dequeueWaiter(): ((c: Conn | null) => void) | null {
@@ -650,11 +715,14 @@ class UpstreamPool {
 
   /** Pop a live idle connection synchronously (the hot path), or null if none. */
   acquireIdleSync(): Conn | null {
+    const now = performance.now()
     while (this.idle.length) {
       const c = this.idle.pop()!
+      if (c.pooledState === 'destroyed')
+        continue
       // Unsolicited bytes arriving on an idle socket (e.g. upstream 408 timeout)
-      // mean the connection is desynchronized — destroy rather than zeroing len.
-      if (!c.closed && c.len === 0) {
+      // or an expired maxLifetime mean the connection should be retired.
+      if (!c.closed && c.len === 0 && !this.isExpired(c, now)) {
         c.socket?.ref()
         c.pos = 0
         c.len = 0
@@ -663,7 +731,7 @@ class UpstreamPool {
       }
       c.pooledState = 'destroyed'
       c.destroy()
-      this.open--
+      this.releaseReservedSlot()
     }
     return null
   }
@@ -686,6 +754,10 @@ class UpstreamPool {
       if (c === POOL_BUSY)
         throw POOL_BUSY
       if (c) {
+        if (c.closed || c.len > 0 || this.isExpired(c)) {
+          this.destroy(c)
+          continue
+        }
         c.pos = 0
         c.len = 0
         this.trackCheckout(c)
@@ -697,6 +769,7 @@ class UpstreamPool {
     }
     try {
       const conn = await this.dial(signal)
+      this.stampLifetime(conn)
       this.trackCheckout(conn)
       return conn
     }
@@ -777,7 +850,7 @@ class UpstreamPool {
       return
     this.inUse.delete(conn)
     conn.clearUpstreamTimer()
-    if (conn.closed) {
+    if (conn.closed || this.isExpired(conn)) {
       conn.pooledState = 'destroyed'
       conn.destroy()
       this.releaseReservedSlot()
@@ -830,7 +903,9 @@ class UpstreamPool {
     if (this.idle.length) {
       const survivors: Conn[] = []
       for (const c of this.idle) {
-        if (c.closed || c.len > 0 || c.idleSince <= cutoff) {
+        if (c.pooledState === 'destroyed')
+          continue
+        if (c.closed || c.len > 0 || c.idleSince <= cutoff || this.isExpired(c, now)) {
           c.pooledState = 'destroyed'
           c.destroy()
           this.releaseReservedSlot()
@@ -894,7 +969,9 @@ function findHeaderEnd(buf: Uint8Array, len: number, from: number): number {
 
 /** Parse a complete response header block sitting in `buf[start..headerEnd)`. */
 function parseHead(buf: Uint8Array, start: number, headerEnd: number): ParsedHead {
-  const text = decoder.decode(buf.subarray(start, headerEnd))
+  // Decode 1:1 as Latin-1 so RFC 9110 obs-text bytes (0x80..0xFF) are preserved
+  // instead of turning into U+FFFD (which causes `new Response` to throw TypeError).
+  const text = Buffer.from(buf.buffer, buf.byteOffset + start, headerEnd - start).toString('latin1')
   const firstEol = text.indexOf('\r\n')
   const statusLine = firstEol === -1 ? text : text.slice(0, firstEol)
   const statusMatch = /^HTTP\/1\.([01]) (\d{3})(?: |$)/.exec(statusLine)
@@ -919,10 +996,17 @@ function parseHead(buf: Uint8Array, start: number, headerEnd: number): ParsedHea
     if (line === '')
       continue
     const colon = line.indexOf(':')
-    if (colon === -1)
+    if (colon <= 0) {
+      // Missing colon or obs-fold continuation line — malformed HTTP/1.1 framing.
+      malformed = true
       continue
+    }
     const name = line.slice(0, colon)
     const value = line.slice(colon + 1).trim()
+    if (!RFC_HEADER_NAME_RE.test(name) || HEADER_CRLF_OR_NUL.test(value)) {
+      malformed = true
+      continue
+    }
     const lower = name.toLowerCase()
     if (lower === 'content-length') {
       const n = /^\d+$/.test(value) ? Number(value) : Number.NaN
@@ -933,6 +1017,11 @@ function parseHead(buf: Uint8Array, start: number, headerEnd: number): ParsedHea
       continue
     }
     if (lower === 'transfer-encoding') {
+      if (chunked) {
+        // Duplicate Transfer-Encoding header is invalid per RFC 9112 §6.1.
+        malformed = true
+        continue
+      }
       const codings = value.split(',').map(c => c.trim().toLowerCase()).filter(Boolean)
       if (codings.length === 1 && codings[0] === 'chunked') {
         chunked = true
@@ -1023,6 +1112,8 @@ export interface PoolRequest {
   signal?: AbortSignal
   /** Max idle connections kept per upstream. */
   maxPerHost?: number
+  /** Optional completion hook fired once the upstream response finishes (avoids extra stream wrapping). */
+  onComplete?: () => void
 }
 
 function isNonTransientDialError(err: unknown): boolean {
@@ -1038,12 +1129,20 @@ function isNonTransientDialError(err: unknown): boolean {
  * (large/streaming uploads, `Expect`, upgrades) so the caller can use `fetch()`.
  */
 export async function proxyViaPool(reqOpts: PoolRequest): Promise<Response> {
-  const { hostPort, method, path, reqHeaders, forwardedHost, forwardedProto, clientIp, originOverride, body, bufferedBody } = reqOpts
+  const { hostPort, method, path, reqHeaders, forwardedHost, forwardedProto, clientIp, originOverride, body, bufferedBody, onComplete } = reqOpts
   const isHead = method === 'HEAD'
 
   const accept = reqHeaders.get('accept')?.toLowerCase() ?? ''
-  if (reqHeaders.get('expect') || reqHeaders.get('upgrade') || accept.includes('text/event-stream'))
+  if (accept.includes('text/event-stream'))
     throw FALLBACK
+
+  const expectHeader = reqHeaders.get('expect')?.trim()
+  if (expectHeader) {
+    if (expectHeader.toLowerCase() !== '100-continue')
+      throw new PoolExpectationFailedError(`Unsupported Expect header: ${expectHeader}`)
+    if (body || (bufferedBody && bufferedBody.length > 0))
+      throw FALLBACK
+  }
 
   let bodyBytes: Uint8Array | null = null
   if (bufferedBody !== undefined) {
@@ -1052,9 +1151,11 @@ export async function proxyViaPool(reqOpts: PoolRequest): Promise<Response> {
     bodyBytes = bufferedBody
   }
   else if (body) {
-    // Only handle bodies with a strict, modest Content-Length. Streaming or
-    // unknown-length uploads are declined *before* the stream is touched, so the
-    // caller can still hand the untouched body to fetch().
+    // Only handle bodies with a strict, modest Content-Length (and no Transfer-Encoding).
+    // Streaming or unknown-length uploads are declined *before* the stream is touched,
+    // so the caller can still hand the untouched body to fetch().
+    if (reqHeaders.has('transfer-encoding'))
+      throw FALLBACK
     const lenHeader = reqHeaders.get('content-length')?.trim() ?? ''
     if (!/^\d+$/.test(lenHeader))
       throw FALLBACK
@@ -1065,7 +1166,11 @@ export async function proxyViaPool(reqOpts: PoolRequest): Promise<Response> {
     if (bodyBytes === null) {
       // Body exceeded its own declared Content-Length (framing mismatch) — never
       // throw FALLBACK after consuming/cancelling the stream.
-      throw new Error('request body exceeded declared Content-Length')
+      throw new PoolBadRequestError('request body exceeded declared Content-Length')
+    }
+    if (bodyBytes.length !== declared) {
+      // Client disconnected or sent fewer bytes than declared — never forward a truncated body.
+      throw new PoolBadRequestError('request body truncated before declared Content-Length')
     }
   }
 
@@ -1094,27 +1199,62 @@ export async function proxyViaPool(reqOpts: PoolRequest): Promise<Response> {
       throw err
     }
 
+    let wroteAnyByte = false
+    let clientAborted = false
+    const onHeadAbort = (): void => {
+      clientAborted = true
+      pool.destroy(conn)
+    }
+    if (reqOpts.signal?.aborted) {
+      pool.destroy(conn)
+      throw new Error('client aborted before upstream write')
+    }
+    reqOpts.signal?.addEventListener('abort', onHeadAbort, { once: true })
+
     try {
       conn.armUpstreamTimer(pool.upstreamTimeoutMs)
+      if (!conn.socket || conn.closed)
+        throw STALE
       if (coalesced) {
-        const written = conn.socket!.write(coalesced)
-        if (written < coalesced.length)
+        const written = conn.socket.write(coalesced)
+        if (written < 0)
+          throw STALE
+        if (written > 0)
+          wroteAnyByte = true
+        if (written < coalesced.length) {
           await conn.writeAll(written > 0 ? coalesced.subarray(written) : coalesced)
+          wroteAnyByte = true
+        }
       }
       else {
-        const written = conn.socket!.write(head)
-        if (written < head.length)
+        const written = conn.socket.write(head)
+        if (written < 0)
+          throw STALE
+        if (written > 0)
+          wroteAnyByte = true
+        if (written < head.length) {
           await conn.writeAll(written > 0 ? head.subarray(written) : head)
-        if (bodyBytes && bodyBytes.length > 0)
+          wroteAnyByte = true
+        }
+        if (bodyBytes && bodyBytes.length > 0) {
           await conn.writeAll(bodyBytes)
+          wroteAnyByte = true
+        }
       }
-      return await readResponse(pool, conn, isHead, reqOpts.signal)
+      return await readResponse(pool, conn, isHead, reqOpts.signal, () => {
+        reqOpts.signal?.removeEventListener('abort', onHeadAbort)
+      }, onComplete)
     }
     catch (err) {
-      const retryable = err === STALE && attempt < MAX_STALE_RETRIES && (conn.fresh || isIdempotent(method))
+      reqOpts.signal?.removeEventListener('abort', onHeadAbort)
+      // RFC 9110 §9.2.2: never automatically retry non-idempotent methods once
+      // any request byte has been transmitted (even on a fresh connection).
+      const retryable = !clientAborted && err === STALE && attempt < MAX_STALE_RETRIES && (!wroteAnyByte || isIdempotent(method))
       pool.destroy(conn)
       if (retryable)
         continue
+      if (clientAborted)
+        throw new Error('client aborted during upstream exchange')
       if (err === STALE)
         throw new Error('upstream closed connection')
       throw err
@@ -1150,6 +1290,8 @@ async function readResponse(
   conn: Conn,
   isHead: boolean,
   signal?: AbortSignal,
+  onHeadComplete?: () => void,
+  onComplete?: () => void,
 ): Promise<Response> {
   let head: ParsedHead
   let interimCount = 0
@@ -1160,6 +1302,10 @@ async function readResponse(
     if (head.malformed) {
       pool.destroy(conn)
       throw new Error('upstream sent malformed response framing')
+    }
+    if (head.status === 101) {
+      pool.destroy(conn)
+      throw new Error('upstream sent unsolicited 101 Switching Protocols on pooled connection')
     }
     if (head.status >= 100 && head.status < 200) {
       if (++interimCount > MAX_INTERIM_RESPONSES) {
@@ -1175,17 +1321,23 @@ async function readResponse(
     break
   }
 
+  onHeadComplete?.()
+
   const responseHeaders = head.headers
 
   if (isBodyless(head.status, isHead)) {
+    const closeAfter204 = head.status === 204 && (head.chunked || head.contentLength > 0)
     if (head.status !== 204 && head.contentLength >= 0)
       responseHeaders.push(['content-length', String(head.contentLength)])
-    finishConn(pool, conn, head.closeConn)
-    return new Response(null, { status: head.status, headers: responseHeaders })
+    // Construct Response BEFORE releasing conn so invalid headers never corrupt pool accounting.
+    const response = new Response(null, { status: head.status, headers: responseHeaders })
+    finishConn(pool, conn, head.closeConn || closeAfter204)
+    onComplete?.()
+    return response
   }
 
   if (head.chunked)
-    return new Response(chunkedStream(pool, conn, head.closeConn, signal), {
+    return new Response(chunkedStream(pool, conn, head.closeConn, signal, onComplete), {
       status: head.status,
       headers: responseHeaders,
     })
@@ -1208,20 +1360,23 @@ async function readResponse(
       }
       conn.pos = 0
       conn.len = 0
+      // Build Response BEFORE releasing conn so any header TypeError cleanly destroys conn.
+      const response = new Response(out, { status: head.status, headers: responseHeaders })
       if (head.closeConn || leftover)
         pool.destroy(conn)
       else
         pool.release(conn)
-      return new Response(out, { status: head.status, headers: responseHeaders })
+      onComplete?.()
+      return response
     }
-    return new Response(fixedLengthStream(pool, conn, head.contentLength, head.closeConn, signal), {
+    return new Response(fixedLengthStream(pool, conn, head.contentLength, head.closeConn, signal, onComplete), {
       status: head.status,
       headers: responseHeaders,
     })
   }
 
   // No framing info: body runs until the connection closes; not reusable.
-  return new Response(untilCloseStream(pool, conn, signal), { status: head.status, headers: responseHeaders })
+  return new Response(untilCloseStream(pool, conn, signal, onComplete), { status: head.status, headers: responseHeaders })
 }
 
 /**
@@ -1249,6 +1404,7 @@ function fixedLengthStream(
   contentLength: number,
   closeConn: boolean,
   signal?: AbortSignal,
+  onComplete?: () => void,
 ): ReadableStream<Uint8Array> {
   const buffered = conn.len - conn.pos
   const first = buffered > 0 ? conn.buf.slice(conn.pos, conn.len) : null
@@ -1261,6 +1417,13 @@ function fixedLengthStream(
   conn.streamingBody = true
 
   let cancelled = false
+  let completed = false
+  const markDone = (): void => {
+    if (!completed) {
+      completed = true
+      onComplete?.()
+    }
+  }
   let downstreamController: ReadableStreamDefaultController<Uint8Array> | undefined
   const cleanupSignal = (): void => signal?.removeEventListener('abort', abortDownstream)
   const abortDownstream = (): void => {
@@ -1269,8 +1432,9 @@ function fixedLengthStream(
     cancelled = true
     conn.bodyQueue = null
     pool.destroy(conn)
+    markDone()
     try {
-      downstreamController?.close()
+      downstreamController?.error(new DOMException('Aborted', 'AbortError'))
     }
     catch {}
   }
@@ -1283,6 +1447,7 @@ function fixedLengthStream(
       pool.destroy(conn)
     else
       pool.release(conn)
+    markDone()
     controller.close()
   }
 
@@ -1326,6 +1491,7 @@ function fixedLengthStream(
           cleanupSignal()
           conn.bodyQueue = null
           pool.destroy(conn)
+          markDone()
           if (!cancelled)
             controller.error(new Error(conn.timedOut ? 'upstream timed out mid-body' : 'upstream closed mid-body'))
           return
@@ -1338,6 +1504,7 @@ function fixedLengthStream(
       cleanupSignal()
       conn.bodyQueue = null
       pool.destroy(conn)
+      markDone()
     },
   })
 }
@@ -1347,9 +1514,17 @@ function untilCloseStream(
   pool: UpstreamPool,
   conn: Conn,
   signal?: AbortSignal,
+  onComplete?: () => void,
 ): ReadableStream<Uint8Array> {
   conn.streamingBody = true
   let cancelled = false
+  let completed = false
+  const markDone = (): void => {
+    if (!completed) {
+      completed = true
+      onComplete?.()
+    }
+  }
   let downstreamController: ReadableStreamDefaultController<Uint8Array> | undefined
   const cleanupSignal = (): void => signal?.removeEventListener('abort', abortDownstream)
   const abortDownstream = (): void => {
@@ -1357,8 +1532,9 @@ function untilCloseStream(
       return
     cancelled = true
     pool.destroy(conn)
+    markDone()
     try {
-      downstreamController?.close()
+      downstreamController?.error(new DOMException('Aborted', 'AbortError'))
     }
     catch {}
   }
@@ -1387,6 +1563,7 @@ function untilCloseStream(
           cleanupSignal()
           const timedOut = conn.timedOut
           pool.destroy(conn)
+          markDone()
           if (!cancelled) {
             if (timedOut)
               controller.error(new Error('upstream timed out mid-body'))
@@ -1402,6 +1579,7 @@ function untilCloseStream(
       cancelled = true
       cleanupSignal()
       pool.destroy(conn)
+      markDone()
     },
   })
 }
@@ -1416,11 +1594,19 @@ function chunkedStream(
   conn: Conn,
   closeConn: boolean,
   signal?: AbortSignal,
+  onComplete?: () => void,
 ): ReadableStream<Uint8Array> {
   conn.streamingBody = true
   let remaining = 0
   let needTrailerCrlf = false
   let cancelled = false
+  let completed = false
+  const markDone = (): void => {
+    if (!completed) {
+      completed = true
+      onComplete?.()
+    }
+  }
   let downstreamController: ReadableStreamDefaultController<Uint8Array> | undefined
 
   const cleanupSignal = (): void => signal?.removeEventListener('abort', abortDownstream)
@@ -1429,16 +1615,16 @@ function chunkedStream(
       return
     cancelled = true
     pool.destroy(conn)
+    markDone()
     try {
-      downstreamController?.close()
+      downstreamController?.error(new DOMException('Aborted', 'AbortError'))
     }
     catch {}
   }
 
   // Read the next CRLF-terminated line starting at conn.pos with incremental scan.
-  async function readLine(allowCleanEof: true): Promise<string | null>
-  async function readLine(allowCleanEof?: false): Promise<string>
-  async function readLine(allowCleanEof = false): Promise<string | null> {
+  // Per RFC 9112 §7.1, premature EOF before the `0\r\n\r\n` terminator is always an error.
+  async function readLine(): Promise<string> {
     let scanFrom = conn.pos
     for (;;) {
       for (let i = scanFrom; i + 1 < conn.len; i++) {
@@ -1452,11 +1638,8 @@ function chunkedStream(
           return line
         }
       }
-      if (conn.closed) {
-        if (allowCleanEof && !conn.timedOut && conn.pos === conn.len)
-          return null
-        throw new Error(conn.timedOut ? 'upstream timed out mid-chunk-header' : 'upstream closed mid-chunk-header')
-      }
+      if (conn.closed)
+        throw new Error(conn.timedOut ? 'upstream timed out mid-chunk-header' : 'upstream closed before final chunk')
       if (conn.len - conn.pos > MAX_HEADER_BYTES)
         throw new Error('upstream chunk header too large')
       const prevAvail = conn.len - conn.pos
@@ -1483,6 +1666,7 @@ function chunkedStream(
               if (conn.closed) {
                 cleanupSignal()
                 pool.destroy(conn)
+                markDone()
                 if (!cancelled)
                   controller.error(new Error(conn.timedOut ? 'upstream timed out mid-chunk' : 'upstream closed mid-chunk'))
                 return
@@ -1509,18 +1693,13 @@ function chunkedStream(
               throw new Error('upstream sent malformed chunk terminator')
             needTrailerCrlf = false
           }
-          const sizeLine = await readLine(true)
-          if (sizeLine === null) {
-            pool.destroy(conn)
-            cleanupSignal()
-            controller.close()
-            return
-          }
+          const sizeLine = await readLine()
           const semi = sizeLine.indexOf(';')
           const sizeToken = (semi === -1 ? sizeLine : sizeLine.slice(0, semi)).trim()
           if (!/^[0-9a-fA-F]+$/.test(sizeToken)) {
             cleanupSignal()
             pool.destroy(conn)
+            markDone()
             controller.error(new Error('upstream sent malformed chunk size'))
             return
           }
@@ -1528,6 +1707,7 @@ function chunkedStream(
           if (!Number.isSafeInteger(size) || size < 0) {
             cleanupSignal()
             pool.destroy(conn)
+            markDone()
             controller.error(new Error('upstream sent malformed chunk size'))
             return
           }
@@ -1544,6 +1724,7 @@ function chunkedStream(
             }
             finishConn(pool, conn, closeConn)
             cleanupSignal()
+            markDone()
             controller.close()
             return
           }
@@ -1553,6 +1734,7 @@ function chunkedStream(
       catch (error) {
         pool.destroy(conn)
         cleanupSignal()
+        markDone()
         if (!cancelled)
           controller.error(error)
       }
@@ -1561,15 +1743,11 @@ function chunkedStream(
       cancelled = true
       cleanupSignal()
       pool.destroy(conn)
+      markDone()
     },
   })
 }
 
-/**
- * Serialize the request line + headers. Rejects CR/LF/NUL injection, strips
- * RFC 9110 hop-by-hop + Connection-nominated headers, and derives Content-Length
- * solely from the buffered `bodyBytes` so pooled keepalive sockets never desync.
- */
 function serializeRequest(
   method: string,
   path: string,
@@ -1581,18 +1759,22 @@ function serializeRequest(
   originOverride: string | undefined,
   bodyBytes: Uint8Array | null,
 ): Uint8Array {
+  const peer = clientIp || '127.0.0.1'
+  const formattedHost = formatHostHeaderValue(hostValue)
   if (
-    HEADER_CRLF_OR_NUL.test(method)
-    || HEADER_CRLF_OR_NUL.test(path)
-    || HEADER_CRLF_OR_NUL.test(hostValue)
+    !method
+    || !path
+    || REQUEST_LINE_UNSAFE.test(method)
+    || REQUEST_LINE_UNSAFE.test(path)
+    || HEADER_CRLF_OR_NUL.test(formattedHost)
     || HEADER_CRLF_OR_NUL.test(forwardedHost)
+    || HEADER_CRLF_OR_NUL.test(peer)
     || (originOverride !== undefined && HEADER_CRLF_OR_NUL.test(originOverride))
   ) {
-    throw new Error('refusing request with CR/LF/NUL in HTTP head')
+    throw new PoolBadRequestError('refusing request with unsafe characters in HTTP head')
   }
 
-  const peer = clientIp || '127.0.0.1'
-  let head = `${method} ${path} HTTP/1.1\r\nhost: ${hostValue}\r\n`
+  let head = `${method} ${path} HTTP/1.1\r\nhost: ${formattedHost}\r\n`
     + `x-forwarded-for: ${peer}\r\nx-real-ip: ${peer}\r\nx-forwarded-proto: ${forwardedProto}\r\n`
     + `x-forwarded-host: ${forwardedHost}\r\n`
   if (originOverride !== undefined)
@@ -1608,12 +1790,23 @@ function serializeRequest(
     if (originOverride !== undefined && name === 'origin')
       continue
     if (HEADER_CRLF_OR_NUL.test(name) || HEADER_CRLF_OR_NUL.test(value))
-      throw new Error('refusing request header containing CR/LF/NUL')
+      throw new PoolBadRequestError('refusing request header containing CR/LF/NUL')
     head += `${name}: ${value}\r\n`
   }
   head += 'connection: keep-alive\r\n'
-  if (bodyBytes !== null)
+  if (bodyBytes !== null) {
     head += `content-length: ${bodyBytes.length}\r\n`
+  }
+  else if (
+    method === 'POST'
+    || method === 'PUT'
+    || method === 'PATCH'
+    || reqHeaders.get('content-length')?.trim() === '0'
+  ) {
+    // Strict HTTP/1.1 upstreams return 411 Length Required when POST/PUT/PATCH
+    // lacks Content-Length even with an empty body.
+    head += 'content-length: 0\r\n'
+  }
   head += '\r\n'
   return encoder.encode(head)
 }

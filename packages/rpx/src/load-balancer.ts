@@ -97,7 +97,7 @@ function normalizeUpstreams(from: ProxyFrom): UpstreamState[] {
     const target: UpstreamTarget = typeof entry === 'string' ? { url: entry } : entry
     return {
       url: target.url,
-      weight: target.weight && target.weight > 0 ? target.weight : 1,
+      weight: typeof target.weight === 'number' && Number.isFinite(target.weight) && target.weight > 0 ? target.weight : 1,
       healthy: true,
       activeConnections: 0,
       consecutiveFailures: 0,
@@ -213,38 +213,62 @@ function selectWeightedRoundRobin(candidates: UpstreamState[]): UpstreamState {
   return best
 }
 
-function selectLeastConnections(candidates: UpstreamState[]): UpstreamState {
-  let best = candidates[0]
-  for (let i = 1; i < candidates.length; i++) {
-    if (candidates[i].activeConnections < best.activeConnections)
-      best = candidates[i]
+function selectLeastConnections(pool: UpstreamPool, candidates: UpstreamState[]): UpstreamState {
+  // Start scanning from `pool.cursor` so ties distribute round-robin instead of
+  // starving every upstream after index 0 under low/fast traffic.
+  const start = pool.cursor % candidates.length
+  let best = candidates[start]!
+  let bestIdx = start
+  for (let offset = 1; offset < candidates.length; offset++) {
+    const idx = (start + offset) % candidates.length
+    const cand = candidates[idx]!
+    if (cand.activeConnections < best.activeConnections) {
+      best = cand
+      bestIdx = idx
+    }
   }
+  pool.cursor = (bestIdx + 1) % candidates.length
   return best
 }
 
-/**
- * Pick the next upstream per the pool's configured strategy, considering only
- * currently-healthy upstreams (unless the pool is a degenerate single-upstream
- * pool — see {@link healthyUpstreams}). Returns `undefined` when the pool has
- * no upstreams at all, or every upstream (in an N>1 pool) is unhealthy — the
- * caller should respond with a 502 in that case.
- */
+function claimHalfOpenIfNeeded(pool: UpstreamPool, chosen: UpstreamState): UpstreamState {
+  // Prevent a thundering herd when a passively ejected upstream's cooldown
+  // expires: bump its cooldown immediately so only this single probe request
+  // hits it while concurrent requests stay on healthy backends.
+  if (!chosen.healthy && !pool.healthCheck.enabled)
+    chosen.unhealthyUntil = Date.now() + DEFAULT_PASSIVE_COOLDOWN_MS
+  return chosen
+}
+
 export function selectUpstream(pool: UpstreamPool): UpstreamState | undefined {
   const candidates = healthyUpstreams(pool)
   if (candidates.length === 0)
     return undefined
   if (candidates.length === 1)
-    return candidates[0]
+    return claimHalfOpenIfNeeded(pool, candidates[0]!)
 
   switch (pool.strategy) {
     case 'weighted-round-robin':
-      return selectWeightedRoundRobin(candidates)
+      return claimHalfOpenIfNeeded(pool, selectWeightedRoundRobin(candidates))
     case 'least-connections':
-      return selectLeastConnections(candidates)
+      return claimHalfOpenIfNeeded(pool, selectLeastConnections(pool, candidates))
     case 'round-robin':
     default:
-      return selectRoundRobin(pool, candidates)
+      return claimHalfOpenIfNeeded(pool, selectRoundRobin(pool, candidates))
   }
+}
+
+/**
+ * Pick an alternate healthy upstream excluding `excludeUrl` for one-shot
+ * failover of idempotent requests when the primary backend fails to connect.
+ */
+export function selectAlternateUpstream(pool: UpstreamPool, excludeUrl: string): UpstreamState | undefined {
+  const candidates = healthyUpstreams(pool).filter(u => u.url !== excludeUrl)
+  if (candidates.length === 0)
+    return undefined
+  if (candidates.length === 1)
+    return claimHalfOpenIfNeeded(pool, candidates[0]!)
+  return claimHalfOpenIfNeeded(pool, selectRoundRobin(pool, candidates))
 }
 
 /** Record a successful outcome for `upstream` — passive health-check bookkeeping. */
@@ -308,8 +332,12 @@ async function probeUpstream(pool: UpstreamPool, upstream: UpstreamState): Promi
       redirect: 'manual',
     })
     void res.body?.cancel().catch(() => {})
-    if (pool.healthCheckTimer !== null)
-      markSuccess(pool, upstream)
+    if (pool.healthCheckTimer !== null) {
+      if (res.status >= 200 && res.status < 400)
+        markSuccess(pool, upstream)
+      else
+        markFailure(pool, upstream)
+    }
   }
   catch {
     if (pool.healthCheckTimer !== null)
