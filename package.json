@@ -69,10 +69,10 @@
     "build:binaries": "bun scripts/compile-binaries.ts"
   },
   "devDependencies": {
-    "@stacksjs/bumpx": "^0.2.17",
+    "@stacksjs/bumpx": "^0.2.36",
     "@stacksjs/tlsx": "^0.13.19",
-    "better-dx": "^0.2.15",
-    "vite": "^8.0.1"
+    "better-dx": "^0.2.47",
+    "vite": "^8.4.2"
   },
   "workspaces": [
     "packages/*"
