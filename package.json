@@ -69,10 +69,10 @@
     "build:binaries": "bun scripts/compile-binaries.ts"
   },
   "devDependencies": {
-    "@stacksjs/bumpx": "^0.2.17",
-    "@stacksjs/tlsx": "^0.13.19",
-    "better-dx": "^0.2.15",
-    "vite": "^8.0.1"
+    "@stacksjs/bumpx": "^0.2.37",
+    "@stacksjs/tlsx": "^0.13.20",
+    "better-dx": "^0.2.47",
+    "vite": "^8.4.6"
   },
   "workspaces": [
     "packages/*"
@@ -86,6 +86,6 @@
     "commit-msg": "bunx gitlint --edit \"$1\""
   },
   "overrides": {
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   }
 }
