@@ -1,5 +1,19 @@
 # Changelog
 
+[Compare changes](https://github.com/stacksjs/rpx/compare/v0.11.69...v0.11.70)
+
+## 🐛 Bug Fixes
+
+- **static**: follow the site root when a deploy moves it ([5f025e1](https://github.com/stacksjs/rpx/commit/5f025e12)) _(by Chris <chris@stacksjs.com>)_
+
+## 🤖 Continuous Integration
+
+- **release**: create the GitHub release after npm, in its own step ([0847c79](https://github.com/stacksjs/rpx/commit/0847c792)) _(by Chris <chris@stacksjs.com>)_
+
+## Contributors
+
+- _Chris <chris@stacksjs.com>_
+
 [Compare changes](https://github.com/stacksjs/rpx/compare/v0.11.68...v0.11.69)
 
 ## 🐛 Bug Fixes
