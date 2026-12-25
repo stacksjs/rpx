@@ -1,5 +1,19 @@
 # Changelog
 
+[Compare changes](https://github.com/stacksjs/rpx/compare/v0.11.67...v0.11.68)
+
+## ✨ Features
+
+- **proxy**: name the real client behind a trusted CDN ([b60384c](https://github.com/stacksjs/rpx/commit/b60384c)) _(by Chris <chrisbreuer93@gmail.com>)_
+
+## 🔧 Chores
+
+- release v0.11.68 ([5fc3092](https://github.com/stacksjs/rpx/commit/5fc3092)) _(by Chris <chrisbreuer93@gmail.com>)_
+
+## Contributors
+
+- _Chris <chrisbreuer93@gmail.com>_
+
 [Compare changes](https://github.com/stacksjs/rpx/compare/v0.11.66...v0.11.67)
 
 ## ✨ Features
