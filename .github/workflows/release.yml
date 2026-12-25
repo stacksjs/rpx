@@ -23,6 +23,8 @@ concurrency:
 jobs:
   release:
     runs-on: ubuntu-latest
+    # A release takes 10 to 20 minutes. Without a limit, a stuck one ran for hours.
+    timeout-minutes: 60
     permissions:
       contents: write
       id-token: write
@@ -142,21 +144,41 @@ jobs:
           fi
           pantry publish "${ARGS[@]}" ./packages/rpx ./packages/bun-plugin ./packages/vite-plugin
 
-      - name: Publish to npm and Create GitHub Release via Pantry
+      # No --github-release here: Pantry then uploads every archive again after
+      # each package. Three releases stopped after the second package that way,
+      # and vite-plugin-rpx never reached npm.
+      - name: Publish to npm
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_REF_NAME: ${{ steps.resolve-tag.outputs.tag }}
-          RELEASE_FILES: ${{ steps.binaries.outputs.files }}
           DRY_RUN: ${{ inputs.dry_run == true }}
         run: |
           ARGS=(--npm --access public --ignore-scripts)
           if [[ "$DRY_RUN" == "true" ]]; then
             ARGS+=(--dry-run)
-          else
-            ARGS+=(--github-release --files "$RELEASE_FILES")
           fi
           pantry publish "${ARGS[@]}" ./packages/rpx ./packages/bun-plugin ./packages/vite-plugin
+
+      # Safe to run again for a tag: only archives the release lacks are uploaded.
+      - name: Create GitHub Release
+        if: inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.resolve-tag.outputs.tag }}
+          RELEASE_FILES: ${{ steps.binaries.outputs.files }}
+        run: |
+          if ! gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --verify-tag --title "$RELEASE_TAG" --notes ""
+          fi
+
+          UPLOADED=$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[] | select(.state == "uploaded") | .name')
+          IFS=',' read -ra FILES <<< "$RELEASE_FILES"
+          for file in "${FILES[@]}"; do
+            if grep -qxF "$(basename "$file")" <<< "$UPLOADED"; then
+              echo "Already on the release: $file"
+            else
+              gh release upload "$RELEASE_TAG" "$file" --clobber
+            fi
+          done
 
       - name: Verify GitHub Release
         if: inputs.dry_run != true
