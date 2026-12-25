@@ -22,7 +22,7 @@ import type { ResolvedRedirect } from './redirect'
 import type { ResolvedStaticRoute } from './static-files'
 import type { PathRewrite } from './types'
 import { enforceBasicAuthAsync } from './auth'
-import { canonicalizeRoutePath } from './host-routes'
+import { canonicalizeRoutePath, forwardablePath } from './host-routes'
 import { applyImgxTransform } from './imgx'
 import { markFailure, markSuccess, selectAlternateUpstream, selectUpstream } from './load-balancer'
 import {
@@ -582,19 +582,18 @@ export interface ProxyFetchHandlerOptions {
 /**
  * Resolve the upstream target (`host` + `path`) for a request against a route,
  * evaluating `basePath` and `pathRewrites` against the canonicalized pathname
- * so `//docs` or `/%61dmin` can never bypass prefix stripping or rewrites.
+ * so `//docs` or `/%61dmin` can never bypass prefix stripping or rewrites. The
+ * path itself goes out as the client encoded it; see {@link forwardablePath}.
  */
 function resolveTarget(
   rawPathname: string,
-  canonicalPathname: string,
   route: ProxyRoute,
   upstream: UpstreamState | undefined,
   verbose?: boolean,
 ): { targetHost: string, targetPath: string, rewritten: boolean } {
   let targetHost = upstream?.url ?? route.sourceHost ?? ''
   const stripBase = route.stripBasePathPrefix ?? false
-  const effectivePath = rawPathname === canonicalPathname ? rawPathname : canonicalPathname
-  let targetPath = stripBase ? stripBasePath(effectivePath, route.basePath) : effectivePath
+  let targetPath = forwardablePath(rawPathname, stripBase ? route.basePath : undefined)
 
   const rewriteMatch = resolvePathRewrite(targetPath, route.pathRewrites)
   if (rewriteMatch) {
@@ -679,7 +678,6 @@ interface DispatchUpstreamContext {
   req: Request
   route: ProxyRoute
   pathname: string
-  canonicalPathname: string
   search: string
   hostname: string
   forwardedHost: string
@@ -700,7 +698,6 @@ async function dispatchHttpUpstream(
     req,
     route,
     pathname,
-    canonicalPathname,
     search,
     hostname,
     forwardedHost,
@@ -711,7 +708,7 @@ async function dispatchHttpUpstream(
     scannedBuffer,
     verbose,
   } = ctx
-  const { targetHost, targetPath, rewritten } = resolveTarget(pathname, canonicalPathname, route, upstream, verbose)
+  const { targetHost, targetPath, rewritten } = resolveTarget(pathname, route, upstream, verbose)
   const originOverride = route.changeOrigin ? `http://${formatUrlAuthority(targetHost)}` : undefined
   // If a pathRewrite directed traffic to a different host, do not charge the
   // route's primary upstreamPool with activeConnections or health outcomes.
@@ -872,7 +869,7 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
     // Redirect route: answer with a `Location` instead of touching an upstream
     // or disk. Enforced after the auth gate but before every transport.
     if (route.redirect) {
-      const redirPath = route.stripBasePathPrefix ? stripBasePath(canonicalPathname, route.basePath) : pathname
+      const redirPath = route.stripBasePathPrefix ? forwardablePath(pathname, route.basePath) : pathname
       const location = buildRedirectLocation(route.redirect, redirPath, search)
       debugLog('request', `${route.redirect.status} redirect ${hostname}${pathname} → ${location}`, verbose)
       return new Response(null, { status: route.redirect.status, headers: { location } })
@@ -881,7 +878,7 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
     // Static file serving short-circuits everything else.
     if (route.static) {
       const strip = route.stripBasePathPrefix ?? true
-      const staticPath = strip ? stripBasePath(canonicalPathname, route.basePath) : pathname
+      const staticPath = strip ? forwardablePath(pathname, route.basePath) : pathname
       const staticRes = await serveStaticFile(staticPath, route.static, {
         mountPath: strip ? route.basePath : undefined,
         search,
@@ -926,7 +923,7 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
       if (!server || !wsUpstream)
         return new Response('WebSocket upgrade not supported here', { status: 400 })
 
-      const { targetHost, targetPath, rewritten } = resolveTarget(pathname, canonicalPathname, route, wsUpstream, verbose)
+      const { targetHost, targetPath, rewritten } = resolveTarget(pathname, route, wsUpstream, verbose)
       const targetUrl = `ws://${formatUrlAuthority(targetHost)}${targetPath}${search}`
 
       const rawProtoHeader = req.headers.get('sec-websocket-protocol') ?? ''
@@ -997,7 +994,6 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
       req,
       route,
       pathname,
-      canonicalPathname,
       search,
       hostname,
       forwardedHost,

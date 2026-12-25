@@ -3,7 +3,7 @@ import { execFileSync, execSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import { Logger } from '@stacksjs/clarity'
-import { canonicalizeRoutePath, normalizePathPrefix } from './host-routes'
+import { canonicalizeRoutePath, forwardablePath, normalizePathPrefix } from './host-routes'
 
 const logger = new Logger('rpx', {
   showTags: false,
@@ -418,8 +418,8 @@ export function resolvePathRewrite(
     if (matched) {
       const targetHost = HTTP_SCHEME_RE.test(rewrite.to) ? new URL(rewrite.to).host : rewrite.to
       const targetPath = rewrite.stripPrefix === true && from !== '/'
-        ? (canonical.slice(from.length) || '/')
-        : canonical
+        ? forwardablePath(pathname, from)
+        : forwardablePath(pathname)
       return { targetHost, targetPath }
     }
   }

@@ -86,6 +86,54 @@ export function canonicalizeRoutePath(pathname: string): string {
   return normalized.replace(/^\/+/, '/')
 }
 
+/** Percent-encode a decoded path for a request line or `Location`, keeping `/` as the separator. */
+function encodeCanonicalPath(canonical: string): string {
+  return canonical.split('/').map(segment => encodeURIComponent(segment.toWellFormed())).join('/')
+}
+
+/**
+ * The path to send onward for a request, still percent-encoded, with `prefix`
+ * removed when given.
+ *
+ * {@link canonicalizeRoutePath} DECODES, which is right for matching and wrong
+ * for forwarding: `/a%20b` became an invalid request line, `/what%3Fnow` grew a
+ * query string, and `/@scope%2Fname` turned into two segments. So the client's
+ * own encoding is forwarded untouched.
+ *
+ * The one exception is a path whose decoded form contains `.` or `..` segments
+ * (`/admin/..%2fpublic`). The gateway authorized what that resolves to, and an
+ * upstream may resolve it differently, so the resolved path is sent instead,
+ * re-encoded. The same goes for a prefix that only matches once decoded across
+ * a separator (`/docs%2Fguide`).
+ */
+export function forwardablePath(pathname: string, prefix?: string): string {
+  const canonical = canonicalizeRoutePath(pathname)
+  const from = normalizePathPrefix(prefix)
+  const strip = from !== '/' && pathPrefixMatches(canonical, from)
+
+  if (canonical === pathname)
+    return strip ? canonical.slice(from.length) || '/' : canonical
+
+  const hasDotSegments = lenientDecodePercent(pathname)
+    .split(/[\\/]/)
+    .some(segment => segment === '.' || segment === '..')
+  if (!hasDotSegments) {
+    if (!strip)
+      return pathname
+    // Cut at the first separator whose left side is the prefix. No dot segments
+    // means each literal `/` only ever extends the canonical form.
+    for (let end = pathname.indexOf('/', 1); ; end = pathname.indexOf('/', end + 1)) {
+      const head = end === -1 ? pathname : pathname.slice(0, end)
+      const seen = canonicalizeRoutePath(head)
+      if (seen === from)
+        return end === -1 ? '/' : pathname.slice(end)
+      if (end === -1 || seen.length > from.length)
+        break
+    }
+  }
+  return encodeCanonicalPath(strip ? canonical.slice(from.length) || '/' : canonical)
+}
+
 /**
  * Normalize a path prefix to a leading-slash, no-trailing-slash form so prefix
  * comparisons are predictable. `''`/`undefined`/`'/'` all normalize to `'/'`
