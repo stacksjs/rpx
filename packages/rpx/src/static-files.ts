@@ -208,20 +208,6 @@ export function resolveStaticFile(
   return resolveStaticFileInternal(pathname, route, context)?.resolution ?? null
 }
 
-const realRootCache = new WeakMap<ResolvedStaticRoute, Promise<string>>()
-
-function getRealRoot(route: ResolvedStaticRoute): Promise<string> {
-  let cached = realRootCache.get(route)
-  if (!cached) {
-    cached = fsp.realpath(route.dir).catch((err) => {
-      realRootCache.delete(route)
-      throw err
-    })
-    realRootCache.set(route, cached)
-  }
-  return cached
-}
-
 interface VerifiedFile {
   realPath: string
   size: number
@@ -415,13 +401,19 @@ export async function serveStaticFile(
   if (resolution.redirectTo)
     return new Response(null, { status: 301, headers: { Location: resolution.redirectTo } })
 
+  // Resolved per request, never remembered: a deploy publishes by moving the
+  // root symlink to a new release, and a remembered target would make every file
+  // of that release look like an escape from the old one, a 403 for the whole
+  // site until the gateway restarts. Files are then read under this one target,
+  // so a deploy landing mid-request cannot split the root from its file.
   let realRoot: string
   try {
-    realRoot = await getRealRoot(route)
+    realRoot = await fsp.realpath(route.dir)
   }
   catch {
     return new Response(isHead ? null : 'Not Found', { status: 404 })
   }
+  const underRealRoot = (filePath: string): string => path.join(realRoot, path.relative(route.dir, filePath))
 
   const cacheControl = route.maxAge > 0
     ? `public, max-age=${route.maxAge}`
@@ -441,7 +433,7 @@ export async function serveStaticFile(
   }
 
   for (const candidate of candidates) {
-    const checked = await resolveSafeRegularFile(candidate, realRoot)
+    const checked = await resolveSafeRegularFile(underRealRoot(candidate), realRoot)
     if (checked.status === 'forbidden')
       return new Response(isHead ? null : 'Forbidden', { status: 403 })
     if (checked.status === 'ok')
@@ -451,7 +443,7 @@ export async function serveStaticFile(
   // SPA fallback: serve the root index.html so client-side routing works.
   if (route.spa) {
     const spaPath = path.join(route.dir, 'index.html')
-    const spaChecked = await resolveSafeRegularFile(spaPath, realRoot)
+    const spaChecked = await resolveSafeRegularFile(underRealRoot(spaPath), realRoot)
     if (spaChecked.status === 'forbidden')
       return new Response(isHead ? null : 'Forbidden', { status: 403 })
     if (spaChecked.status === 'ok')

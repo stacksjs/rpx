@@ -197,6 +197,71 @@ describe('serveStaticFile security and HTTP compliance', () => {
     }
   }
 
+  it('serves the new release after a deploy moves the root symlink', async () => {
+    const base = await fsp.mkdtemp(path.join(os.tmpdir(), 'rpx-static-release-'))
+    const current = path.join(base, 'current')
+    const release = async (id: string) => {
+      const dir = path.join(base, 'releases', id)
+      await fsp.mkdir(path.join(dir, 'guide'), { recursive: true })
+      await fsp.writeFile(path.join(dir, 'index.html'), id)
+      await fsp.writeFile(path.join(dir, 'guide', 'index.html'), `guide ${id}`)
+      await fsp.symlink(dir, `${current}.tmp`)
+      await fsp.rename(`${current}.tmp`, current)
+    }
+    try {
+      await release('a')
+      // One route object for the life of the gateway, as in production.
+      const route = resolveStaticRoute({ dir: current, spa: true }, false)
+      const read = async (pathname: string) => {
+        const res = await serveStaticFile(pathname, route)
+        return `${res.status} ${await res.text()}`
+      }
+      expect(await read('/')).toBe('200 a')
+
+      await release('b')
+      expect(await read('/')).toBe('200 b')
+      expect(await read('/guide')).toBe('200 guide b')
+      expect(await read('/no/such/page')).toBe('200 b')
+
+      // Moving the root does not widen it: the previous release is outside now.
+      await fsp.symlink(path.join(base, 'releases', 'a', 'index.html'), path.join(base, 'releases', 'b', 'old.html'))
+      expect(await read('/old.html')).toBe('403 Forbidden')
+    }
+    finally {
+      await fsp.rm(base, { recursive: true, force: true })
+    }
+  })
+
+  it('never refuses a request that a deploy overlaps', async () => {
+    const base = await fsp.mkdtemp(path.join(os.tmpdir(), 'rpx-static-overlap-'))
+    const current = path.join(base, 'current')
+    try {
+      for (const id of ['a', 'b']) {
+        await fsp.mkdir(path.join(base, id))
+        await fsp.writeFile(path.join(base, id, 'index.html'), id)
+      }
+      await fsp.symlink(path.join(base, 'a'), current)
+      const route = resolveStaticRoute(current, false)
+      const statuses = new Set<number>()
+      let switching = true
+      const reader = async () => {
+        while (switching)
+          statuses.add((await serveStaticFile('/', route)).status)
+      }
+      const readers = Array.from({ length: 8 }, reader)
+      for (let n = 0; n < 200; n++) {
+        await fsp.symlink(path.join(base, n % 2 ? 'a' : 'b'), `${current}.tmp`)
+        await fsp.rename(`${current}.tmp`, current)
+      }
+      switching = false
+      await Promise.all(readers)
+      expect([...statuses]).toEqual([200])
+    }
+    finally {
+      await fsp.rm(base, { recursive: true, force: true })
+    }
+  })
+
   it('refuses symlinks pointing outside the static root with 403', async () => {
     await withSiteDir(async (dir) => {
       const outside = path.join(os.tmpdir(), `rpx-outside-${Date.now()}.txt`)
