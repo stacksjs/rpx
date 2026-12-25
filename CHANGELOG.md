@@ -1,5 +1,19 @@
 # Changelog
 
+[Compare changes](https://github.com/stacksjs/rpx/compare/v0.11.68...v0.11.69)
+
+## 🐛 Bug Fixes
+
+- **scan**: keep the optional malware engine out of other bundles ([d155fa7](https://github.com/stacksjs/rpx/commit/d155fa7)) _(by Chris <chrisbreuer93@gmail.com>)_
+
+## 🔧 Chores
+
+- release v0.11.69 ([8c21a80](https://github.com/stacksjs/rpx/commit/8c21a80)) _(by Chris <chrisbreuer93@gmail.com>)_
+
+## Contributors
+
+- _Chris <chrisbreuer93@gmail.com>_
+
 [Compare changes](https://github.com/stacksjs/rpx/compare/v0.11.67...v0.11.68)
 
 ## ✨ Features
