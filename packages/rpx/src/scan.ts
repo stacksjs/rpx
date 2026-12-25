@@ -620,7 +620,10 @@ async function loadZavScanner(dbPath: string, allowUnsigned: boolean): Promise<B
   let cached = zavEngineCache.get(cacheKey)
   if (!cached) {
     cached = (async () => {
-      const moduleName = '@zig-utils/anti-virus'
+      // An optional peer, so most installs lack it. Minifying inlines a plain
+      // constant into `import('...')`, and whoever then bundles the published
+      // package fails to resolve it. A joined name stays a runtime lookup.
+      const moduleName = ['@zig-utils', 'anti-virus'].join('/')
       const mod = await import(moduleName) as {
         openEngine: (path: string, opts?: { allowUnsigned?: boolean }) => ZavEngineLike
       }
