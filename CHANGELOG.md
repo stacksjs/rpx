@@ -1,5 +1,81 @@
 # Changelog
 
+[Compare changes](https://github.com/stacksjs/rpx/compare/v0.11.66...v0.11.67)
+
+## ✨ Features
+
+- **gateway**: take new routes without closing the shared listener ([8df92a4](https://github.com/stacksjs/rpx/commit/8df92a4)) _(by Chris <chrisbreuer93@gmail.com>)_
+
+## 🐛 Bug Fixes
+
+- **gateway**: report malformed fragments in filename order ([1345356](https://github.com/stacksjs/rpx/commit/1345356)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **proxy**: forward request paths as the client encoded them ([2d2a563](https://github.com/stacksjs/rpx/commit/2d2a563)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **ci**: eliminate buddy-bot command injection and harden scripts ([7b7e244](https://github.com/stacksjs/rpx/commit/7b7e244)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **bench**: harden teardown, pipe handling, and driver error checks ([5e7c750](https://github.com/stacksjs/rpx/commit/5e7c750)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **plugins**: harden vite and bun plugin lifecycle, cleanup, and HMR ([0d26a8a](https://github.com/stacksjs/rpx/commit/0d26a8a)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **cli**: harden flag parsing, compiled startup, logs tail, and sites ([45c0b95](https://github.com/stacksjs/rpx/commit/45c0b95)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **start**: harden startup, port manager, process reaping, and config ([7caab7f](https://github.com/stacksjs/rpx/commit/7caab7f)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **sites**: harden supervisor races, splash security, and resolver ([f013c75](https://github.com/stacksjs/rpx/commit/f013c75)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **dataplane**: fix socket timeouts, pumpBoth deadlock, and proxy loop ([d1ce0f9](https://github.com/stacksjs/rpx/commit/d1ce0f9)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **dataplane**: harden HTTP framing, body spooling, TLS and WAF hooks ([1cca695](https://github.com/stacksjs/rpx/commit/1cca695)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **daemon**: prevent cluster TLS downgrade, harden shutdown and runner ([2f038b0](https://github.com/stacksjs/rpx/commit/2f038b0)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **registry**: support redirect entries, safe reads, and gateway dedupe ([49b474a](https://github.com/stacksjs/rpx/commit/49b474a)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **dns**: harden DNS packets, resolver ownership, and hosts locking ([2065797](https://github.com/stacksjs/rpx/commit/2065797)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **sni**: harden SNI loading, wildcard discovery, and on-demand ACME ([e29cd4b](https://github.com/stacksjs/rpx/commit/e29cd4b)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **tls**: fix macOS trust verification, Root CA locking, and cert checks ([4e9225b](https://github.com/stacksjs/rpx/commit/4e9225b)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **utils**: prevent sudo password stdin leak and harden redaction ([8287dc1](https://github.com/stacksjs/rpx/commit/8287dc1)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **proxy**: harden websocket, compression, failover, and stripping ([712b951](https://github.com/stacksjs/rpx/commit/712b951)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **pool**: harden HTTP/1.1 framing, retries, aborts, and load balancing ([9939242](https://github.com/stacksjs/rpx/commit/9939242)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **static**: deny dotfiles by default and harden range and cache paths ([446d83f](https://github.com/stacksjs/rpx/commit/446d83f)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **routing**: harden path canonicalization, host matching, and redirects ([0235112](https://github.com/stacksjs/rpx/commit/0235112)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **auth**: add async bcrypt verification and harden realm and guards ([5dbff4c](https://github.com/stacksjs/rpx/commit/5dbff4c)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **scan**: harden multipart parsing, decompression, and early verdicts ([2828088](https://github.com/stacksjs/rpx/commit/2828088)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **scripts**: harden cert trust, bash 3.2 compat, and publish order ([f109f3c](https://github.com/stacksjs/rpx/commit/f109f3c)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **bun-plugin**: add serveWithRpx, preserve TLS, add unit tests ([971c5d6](https://github.com/stacksjs/rpx/commit/971c5d6)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **vite-plugin**: wire real proxy lifecycle, fix utils, add real tests ([0061d99](https://github.com/stacksjs/rpx/commit/0061d99)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **cli**: load user config from cwd and validate CLI flags ([b5abe2b](https://github.com/stacksjs/rpx/commit/b5abe2b)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **start**: remove top-level signal hooks, fix redirects and options ([aa18e0f](https://github.com/stacksjs/rpx/commit/aa18e0f)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **daemon**: harden cluster-sni, lock, redirects, idleTimeout, races ([9a620f5](https://github.com/stacksjs/rpx/commit/9a620f5)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **registry**: watch auth, avoid tmp collisions, keep partial JSON ([684db07](https://github.com/stacksjs/rpx/commit/684db07)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **port-manager**: await probe close and synchronize port reservation ([f30405e](https://github.com/stacksjs/rpx/commit/f30405e)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **supervisor**: deduplicate cold starts, add touch, harden resolver ([c4229d4](https://github.com/stacksjs/rpx/commit/c4229d4)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **process-manager**: reap process groups and prevent stop deadlock ([3a3f11d](https://github.com/stacksjs/rpx/commit/3a3f11d)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **dataplane**: harden WAF framing, TLS shutdown, CLI, and sockets ([5c1c6f6](https://github.com/stacksjs/rpx/commit/5c1c6f6)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **dataplane**: harden HTTP parser and body spooler against smuggling ([d54aad8](https://github.com/stacksjs/rpx/commit/d54aad8)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **imgx**: guard pixel bombs, cap blur, fix bare params and headers ([2a14056](https://github.com/stacksjs/rpx/commit/2a14056)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **proxy**: harden WebSockets, fetch fallback, cleanUrls, compression ([b29454d](https://github.com/stacksjs/rpx/commit/b29454d)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **load-balancer**: passive recovery cooldown, zero-alloc select, probes ([353b228](https://github.com/stacksjs/rpx/commit/353b228)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **routing**: O(labels) host lookup, canonical paths, redirect safety ([9c0d3a9](https://github.com/stacksjs/rpx/commit/9c0d3a9)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **proxy-pool**: fix buffer OOM, slot leaks, framing, and pool races ([86d339e](https://github.com/stacksjs/rpx/commit/86d339e)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **gateway**: normalize originGuard headers and harden fragment merge ([2833b82](https://github.com/stacksjs/rpx/commit/2833b82)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **tls**: remove shell injections, enforce 0600 keys, validate certs ([9f07577](https://github.com/stacksjs/rpx/commit/9f07577)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **dns**: harden wire parser, return NODATA, and block traversal ([e8580c6](https://github.com/stacksjs/rpx/commit/e8580c6)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **hosts**: prevent hosts injection, /tmp TOCTOU, and password leaks ([540a7cd](https://github.com/stacksjs/rpx/commit/540a7cd)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **utils**: avoid shell injection and argv leak in execSudoSync ([39b61d1](https://github.com/stacksjs/rpx/commit/39b61d1)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **static**: block symlink escape, open redirects, and add ETag/Range ([6b2649d](https://github.com/stacksjs/rpx/commit/6b2649d)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **scan**: harden multipart parsing, zavd socket, and stream errors ([6bd9406](https://github.com/stacksjs/rpx/commit/6bd9406)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **acme**: reject symlinks and bound challenge token file reads ([a32d1c3](https://github.com/stacksjs/rpx/commit/a32d1c3)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **origin-guard**: harden ACME exemption, secret check, and IPv6 host ([23a810f](https://github.com/stacksjs/rpx/commit/23a810f)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **auth**: harden ACME exemption and fail closed on htpasswd ([4d6dc6e](https://github.com/stacksjs/rpx/commit/4d6dc6e)) _(by Chris <chrisbreuer93@gmail.com>)_
+
+## 👷 Build System
+
+- **packages**: clean dist before build and harden binary packaging ([8432a92](https://github.com/stacksjs/rpx/commit/8432a92)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **dataplane**: forward run args, add lmdb option, fix README lint ([a57febf](https://github.com/stacksjs/rpx/commit/a57febf)) _(by Chris <chrisbreuer93@gmail.com>)_
+
+## 💚 Continuous Integration
+
+- **release**: route release and publish pipeline through pantry ([f0f3e7a](https://github.com/stacksjs/rpx/commit/f0f3e7a)) _(by Chris <chrisbreuer93@gmail.com>)_
+
+## 🔧 Chores
+
+- release v0.11.67 ([9ac6df6](https://github.com/stacksjs/rpx/commit/9ac6df6)) _(by Chris <chrisbreuer93@gmail.com>)_
+- **build**: fix builds, deps, typecheck, CI, and remove stale files ([7500736](https://github.com/stacksjs/rpx/commit/7500736)) _(by Chris <chrisbreuer93@gmail.com>)_
+
+## Contributors
+
+- _Chris <chrisbreuer93@gmail.com>_
+
 [Compare changes](https://github.com/stacksjs/rpx/compare/v0.11.65...v0.11.66)
 
 ## ✨ Features
