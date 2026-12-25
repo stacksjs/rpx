@@ -121,7 +121,7 @@ export async function readGatewayFragments(
     return []
   }
 
-  const results = await Promise.all(names.map(async (file): Promise<GatewayFragmentFile | null> => {
+  const results = await Promise.all(names.map(async (file): Promise<GatewayFragmentFile | { file: string, error: Error }> => {
     try {
       const parsed: unknown = JSON.parse(await readFile(path.join(sitesDir, file), 'utf8'))
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
@@ -129,11 +129,20 @@ export async function readGatewayFragments(
       return { file, fragment: parsed as GatewayFragment }
     }
     catch (err) {
-      onFragmentError(file, err instanceof Error ? err : new Error(String(err)))
-      return null
+      return { file, error: err instanceof Error ? err : new Error(String(err)) }
     }
   }))
-  return results.filter((item): item is GatewayFragmentFile => item !== null)
+
+  // Reported once every read is done, so the order is the filenames' and not
+  // whichever read happened to finish first.
+  const fragments: GatewayFragmentFile[] = []
+  for (const result of results) {
+    if ('error' in result)
+      onFragmentError(result.file, result.error)
+    else
+      fragments.push(result)
+  }
+  return fragments
 }
 
 export interface MergeGatewayOptions {
