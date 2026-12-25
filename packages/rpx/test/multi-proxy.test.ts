@@ -136,7 +136,7 @@ describe('multi-proxy configurations', () => {
 
     beforeEach(() => {
       // Spy on startProxies to avoid actually starting servers
-      startProxiesSpy = spyOn(Start, 'startProxies').mockImplementation(async () => { })
+      startProxiesSpy = spyOn(Start, 'startProxies').mockImplementation(async () => null)
     })
 
     // Without this, the mock leaks into every test file that runs afterward

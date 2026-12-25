@@ -11,6 +11,8 @@ import { log } from './logger'
 import { colors } from './colors'
 import { config } from './config'
 import { runViaDaemon } from './daemon-runner'
+import { listenerChange, missingCertificate } from './gateway-reload'
+import type { GatewayHandle, GatewayReloadResult } from './gateway-reload'
 import { addHosts, checkHosts, removeHosts } from './hosts'
 import { checkExistingCertificates, cleanupCertificates, generateCertificate, httpsConfig, loadSSLConfig } from './https'
 import { resolveImgx } from './imgx'
@@ -21,7 +23,7 @@ import { DefaultPortManager, findAvailablePort, isPortInUse } from './port-manag
 import { processManager } from './process-manager'
 import { createOriginGuard } from './origin-guard'
 import { createProxyFetchHandler, createProxyWebSocketHandler } from './proxy-handler'
-import type { ProxyRoute, ProxyServer as ProxyServerLike } from './proxy-handler'
+import type { ProxyFetchHandler, ProxyRoute, ProxyServer as ProxyServerLike } from './proxy-handler'
 import { resolveRedirect } from './redirect'
 import { readAcmeChallenge } from './acme-challenge'
 import { resolveAuth } from './auth'
@@ -987,10 +989,9 @@ function isHostsManagementEnabled(options: ProxyOptions): boolean {
 // the on-demand wiring (its --fix would wrongly rename to `_options`) — the
 // same false positive documented on runDaemon in daemon.ts.
 // eslint-disable-next-line pickier/no-unused-vars
-export async function startProxies(options?: ProxyOptions): Promise<void> {
-  // Allow re-using a previous SSL config between multiple startProxies calls
-  // This is particularly important for the Vite plugin
-  let mergedOptions = {
+/** Defaults shared by a first start and every later {@link GatewayHandle.reload}. */
+function resolveProxyOptions(options?: ProxyOptions): ResolvedProxyOptions {
+  return {
     from: 'localhost:5173',
     to: 'rpx.localhost',
     https: false,
@@ -1004,14 +1005,96 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
     changeOrigin: false,
     imgx: false,
     regenerateUntrustedCerts: true,
+    ...options,
   } as ResolvedProxyOptions
+}
 
-  if (options) {
-    mergedOptions = {
-      ...mergedOptions,
-      ...options,
+/** The real certificates a configuration serves, read from disk. */
+async function loadGatewayCertificates(
+  options: ResolvedProxyOptions,
+  verbose: boolean,
+): Promise<{ entries: SniTlsEntry[], defaultTls: DefaultTlsContext | null }> {
+  let entries: SniTlsEntry[] = []
+  let defaultTls: DefaultTlsContext | null = null
+
+  if (options.productionCerts) {
+    entries = await buildSniTlsConfig(options.productionCerts, verbose)
+    if (entries.length > 0) {
+      debugLog(
+        'ssl',
+        `Using ${entries.length} production SNI cert(s): ${entries.map(entry => entry.serverName).join(', ')}`,
+        verbose,
+      )
     }
   }
+
+  // LAN production mode: one local-CA leaf for `localCa.hosts` / `.ips`, served
+  // per SNI name and as the default context. It goes FIRST in the SNI set so
+  // the memory cap (`maxTlsContexts`) can never drop it, and it seeds the
+  // on-demand manager so a `.local` host is "already covered" and no ACME
+  // order is ever attempted for it.
+  if (options.localCa) {
+    const local = await ensureLocalCa(options.localCa, { verbose, onDemandTls: options.onDemandTls })
+    const localHosts = new Set(local.entries.map(entry => entry.serverName))
+    entries = [...local.entries, ...entries.filter(entry => !localHosts.has(entry.serverName))]
+    defaultTls = local.defaultTls
+    debugLog(
+      'ssl',
+      `Local CA: ${local.leafMinted ? `minted leaf (${local.renewalReason})` : 'reusing leaf'} for ${[...localHosts].join(', ')}; valid until ${local.notAfter.toISOString()}`,
+      verbose,
+    )
+  }
+
+  return { entries, defaultTls }
+}
+
+/** One option set per route, with the gateway-wide defaults filled in. */
+function expandProxyOptions(mergedOptions: ResolvedProxyOptions, verbose: boolean): ProxyOption[] {
+  return 'proxies' in mergedOptions && Array.isArray(mergedOptions.proxies)
+    ? mergedOptions.proxies.map(proxy => ({
+        ...proxy,
+        https: mergedOptions.https,
+        cleanup: mergedOptions.cleanup,
+        cleanUrls: proxy.cleanUrls ?? ('cleanUrls' in mergedOptions ? mergedOptions.cleanUrls : false),
+        vitePluginUsage: mergedOptions.vitePluginUsage,
+        changeOrigin: proxy.changeOrigin ?? mergedOptions.changeOrigin,
+        imgx: proxy.imgx ?? mergedOptions.imgx,
+        scan: proxy.scan ?? mergedOptions.scan,
+        verbose,
+        _cachedSSLConfig: mergedOptions._cachedSSLConfig,
+      } as ProxyOption))
+    : [{
+        from: 'from' in mergedOptions ? mergedOptions.from : 'localhost:5173',
+        to: 'to' in mergedOptions ? mergedOptions.to : 'rpx.localhost',
+        path: 'path' in mergedOptions ? mergedOptions.path : undefined,
+        pathRewrites: 'pathRewrites' in mergedOptions ? mergedOptions.pathRewrites : undefined,
+        static: 'static' in mergedOptions ? mergedOptions.static : undefined,
+        redirect: 'redirect' in mergedOptions ? mergedOptions.redirect : undefined,
+        loadBalancer: 'loadBalancer' in mergedOptions ? mergedOptions.loadBalancer : undefined,
+        hostsManagement: mergedOptions.hostsManagement,
+        cleanUrls: 'cleanUrls' in mergedOptions ? mergedOptions.cleanUrls : false,
+        https: mergedOptions.https,
+        cleanup: mergedOptions.cleanup,
+        vitePluginUsage: mergedOptions.vitePluginUsage,
+        start: ('start' in mergedOptions) ? mergedOptions.start : undefined,
+        changeOrigin: mergedOptions.changeOrigin,
+        imgx: mergedOptions.imgx,
+        scan: mergedOptions.scan,
+        auth: 'auth' in mergedOptions ? mergedOptions.auth : undefined,
+        verbose,
+        _cachedSSLConfig: mergedOptions._cachedSSLConfig,
+      } as ProxyOption]
+}
+
+/**
+ * Start every configured proxy. A gateway that serves all its routes from one
+ * shared listener resolves to a {@link GatewayHandle}, which can take a new
+ * configuration without closing that listener. Every other mode, and a gateway
+ * that could not bind, resolves to `null`.
+ */
+// eslint-disable-next-line pickier/no-unused-vars
+export async function startProxies(options?: ProxyOptions): Promise<GatewayHandle | null> {
+  const mergedOptions = resolveProxyOptions(options)
 
   const verbose = getVerbose(mergedOptions)
   // `https: false` is a first-class shared-mode setting: plain HTTP on
@@ -1069,7 +1152,7 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
           pathRewrites: mergedOptions.pathRewrites,
         }]
     await runViaDaemon({ proxies, verbose })
-    return
+    return null
   }
 
   // Start dev servers first if configured
@@ -1192,32 +1275,10 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
   // would otherwise fall back to the first SNI entry, another tenant's).
   let defaultTls: DefaultTlsContext | null = null
 
-  if (mergedOptions.productionCerts && !httpsDisabled) {
-    productionTlsConfig = await buildSniTlsConfig(mergedOptions.productionCerts, verbose)
-    if (productionTlsConfig.length > 0) {
-      debugLog(
-        'ssl',
-        `Using ${productionTlsConfig.length} production SNI cert(s): ${productionTlsConfig.map(entry => entry.serverName).join(', ')}`,
-        verbose,
-      )
-    }
-  }
-
-  // LAN production mode: one local-CA leaf for `localCa.hosts` / `.ips`, served
-  // per SNI name and as the default context. It goes FIRST in the SNI set so
-  // the memory cap (`maxTlsContexts`) can never drop it, and it seeds the
-  // on-demand manager below so a `.local` host is "already covered" and no
-  // ACME order is ever attempted for it.
-  if (mergedOptions.localCa && !httpsDisabled) {
-    const local = await ensureLocalCa(mergedOptions.localCa, { verbose, onDemandTls: mergedOptions.onDemandTls })
-    const localHosts = new Set(local.entries.map(entry => entry.serverName))
-    productionTlsConfig = [...local.entries, ...productionTlsConfig.filter(entry => !localHosts.has(entry.serverName))]
-    defaultTls = local.defaultTls
-    debugLog(
-      'ssl',
-      `Local CA: ${local.leafMinted ? `minted leaf (${local.renewalReason})` : 'reusing leaf'} for ${[...localHosts].join(', ')}; valid until ${local.notAfter.toISOString()}`,
-      verbose,
-    )
+  if (!httpsDisabled) {
+    const certificates = await loadGatewayCertificates(mergedOptions, verbose)
+    productionTlsConfig = certificates.entries
+    defaultTls = certificates.defaultTls
   }
 
   // A real-cert listener answers a name it holds no certificate for (a
@@ -1246,41 +1307,7 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
     mergedOptions._cachedSSLConfig = existingSSLConfig
   }
 
-  // Prepare proxy configurations
-  const proxyOptions = 'proxies' in mergedOptions && Array.isArray(mergedOptions.proxies)
-    ? mergedOptions.proxies.map(proxy => ({
-        ...proxy,
-        https: mergedOptions.https,
-        cleanup: mergedOptions.cleanup,
-        cleanUrls: proxy.cleanUrls ?? ('cleanUrls' in mergedOptions ? mergedOptions.cleanUrls : false),
-        vitePluginUsage: mergedOptions.vitePluginUsage,
-        changeOrigin: proxy.changeOrigin ?? mergedOptions.changeOrigin,
-        imgx: proxy.imgx ?? mergedOptions.imgx,
-        scan: proxy.scan ?? mergedOptions.scan,
-        verbose,
-        _cachedSSLConfig: mergedOptions._cachedSSLConfig,
-      } as ProxyOption))
-    : [{
-        from: 'from' in mergedOptions ? mergedOptions.from : 'localhost:5173',
-        to: 'to' in mergedOptions ? mergedOptions.to : 'rpx.localhost',
-        path: 'path' in mergedOptions ? mergedOptions.path : undefined,
-        pathRewrites: 'pathRewrites' in mergedOptions ? mergedOptions.pathRewrites : undefined,
-        static: 'static' in mergedOptions ? mergedOptions.static : undefined,
-        redirect: 'redirect' in mergedOptions ? mergedOptions.redirect : undefined,
-        loadBalancer: 'loadBalancer' in mergedOptions ? mergedOptions.loadBalancer : undefined,
-        hostsManagement: mergedOptions.hostsManagement,
-        cleanUrls: 'cleanUrls' in mergedOptions ? mergedOptions.cleanUrls : false,
-        https: mergedOptions.https,
-        cleanup: mergedOptions.cleanup,
-        vitePluginUsage: mergedOptions.vitePluginUsage,
-        start: ('start' in mergedOptions) ? mergedOptions.start : undefined,
-        changeOrigin: mergedOptions.changeOrigin,
-        imgx: mergedOptions.imgx,
-        scan: mergedOptions.scan,
-        auth: 'auth' in mergedOptions ? mergedOptions.auth : undefined,
-        verbose,
-        _cachedSSLConfig: mergedOptions._cachedSSLConfig,
-      } as ProxyOption]
+  const proxyOptions = expandProxyOptions(mergedOptions, verbose)
 
   // Extract domains for cleanup
   const domains = proxyOptions.map((opt: ProxyOption) => opt.to || 'rpx.localhost')
@@ -1443,6 +1470,7 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
     let rebuilding = false
     const startGen = cleanupGeneration
     const originGuardHeader = mergedOptions.originGuard?.header
+    const live = buildRequestHandler(routeEntries, { originGuard, originGuardHeader, verbose })
     async function rebuildSharedTls(entries: SniTlsEntry[]): Promise<void> {
       if (isCleaningUp || cleanupGeneration !== startGen)
         return
@@ -1466,7 +1494,7 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
           for (let attempt = 0; !rebound && attempt < 60; attempt++) {
             if (isCleaningUp || cleanupGeneration !== startGen)
               return
-            const s = createSharedProxyServer({ routeEntries, listenPort: httpsPort, sslConfig: target, defaultTls, maxTlsContexts, originGuard, originGuardHeader, verbose })
+            const s = createSharedProxyServer({ routeEntries, listenPort: httpsPort, sslConfig: target, defaultTls, maxTlsContexts, originGuard, originGuardHeader, live, verbose })
             if (s) {
               if (isCleaningUp || cleanupGeneration !== startGen) {
                 activeServers.delete(s as unknown as http.Server)
@@ -1493,10 +1521,10 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
     // issuance on the first plaintext hit for an uncovered host.
     const probeHost = bindHostname()
     let redirectServer: http.Server | null = null
+    let routeHosts = new Set(routeEntries.map(entry => entry.host))
     if (httpPort > 0) {
       const isHttpPortBusy = await isPortInUse(httpPort, probeHost, verbose)
       if (!isHttpPortBusy) {
-        const routeHosts = new Set(routeEntries.map(entry => entry.host))
         const shouldEnsureCert = (hostname: string): boolean =>
           reactiveIssuanceAllowed(hostname, routeHosts, name => !!onDemand?.hasServerName(name))
         redirectServer = startHttpRedirectServer(verbose, httpPort, httpsPort, mergedOptions.acmeChallengeWebroot, onDemand, shouldEnsureCert) ?? null
@@ -1525,19 +1553,31 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
       if (verbose)
         log.warn(`Port ${httpsPort} is in use. Shared HTTPS proxy cannot start.`)
       await rollbackSharedStart()
-      return
+      return null
     }
 
     // Seed from the manager's live set when on-demand is active (it may have
     // adopted certs from `certsDir` beyond the initial production set); until
     // it holds anything, serve the pre-on-demand TLS config as-is.
     const initialTls = onDemand && onDemand.sniEntries().length > 0 ? onDemand.sniEntries() : sslConfig
-    sharedServer = createSharedProxyServer({ routeEntries, listenPort: httpsPort, sslConfig: initialTls, defaultTls, maxTlsContexts, originGuard, originGuardHeader, verbose })
+    sharedServer = createSharedProxyServer({ routeEntries, listenPort: httpsPort, sslConfig: initialTls, defaultTls, maxTlsContexts, originGuard, originGuardHeader, live, verbose })
     if (!sharedServer) {
       log.error(`Shared HTTPS proxy failed to bind :${httpsPort}; not exiting`)
       await rollbackSharedStart()
-      return
+      return null
     }
+    return createGatewayHandle({
+      options: mergedOptions,
+      proxyOptions,
+      routeEntries,
+      live,
+      certificates: Array.isArray(sslConfig) ? () => onDemand?.sniEntries() ?? sslConfig : null,
+      onCommit(next, entries) {
+        routeHosts = new Set(entries.map(entry => entry.host))
+        if (onDemand && next.onDemandTls)
+          onDemand.updatePolicy(next.onDemandTls)
+      },
+    })
   }
   else if (useSharedHttp) {
     debugLog('proxies', `Creating shared HTTP server for ${proxyOptions.length} domains on port ${httpPort}`, verbose)
@@ -1562,15 +1602,17 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
       if (verbose)
         log.warn(`Port ${httpPort} is in use. Shared HTTP proxy cannot start.`)
       await rollbackHttpPools()
-      return
+      return null
     }
 
-    const server = createSharedProxyServer({ routeEntries, listenPort: httpPort, sslConfig: null, originGuard, originGuardHeader, verbose })
+    const live = buildRequestHandler(routeEntries, { originGuard, originGuardHeader, verbose })
+    const server = createSharedProxyServer({ routeEntries, listenPort: httpPort, sslConfig: null, originGuard, originGuardHeader, live, verbose })
     if (!server) {
       log.error(`Shared HTTP proxy failed to bind :${httpPort}; not exiting`)
       await rollbackHttpPools()
-      return
+      return null
     }
+    return createGatewayHandle({ options: mergedOptions, proxyOptions, routeEntries, live, certificates: null })
   }
   else {
     // Single proxy or no SSL — use individual servers (original behavior)
@@ -1609,6 +1651,131 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
         log.error(`Failed to start proxy for ${option.to}:`, err)
       }
     }
+    return null
+  }
+}
+
+type RouteEntry = { host: string, path?: string, route: ProxyRoute }
+
+function startUpstreamPool(option: ProxyOption, fallbackHost: string): UpstreamPool {
+  const pool = createUpstreamPool(option.from ?? fallbackHost, option.loadBalancer)
+  startHealthChecks(pool)
+  activeUpstreamPools.add(pool)
+  return pool
+}
+
+/** The part of a shared listener that a reload replaces: everything after TLS. */
+interface LiveRequestHandler {
+  handle: ProxyFetchHandler
+  domains: number
+}
+
+function buildRequestHandler(
+  routeEntries: RouteEntry[],
+  options: { originGuard: ReturnType<typeof createOriginGuard> | null, originGuardHeader?: string, verbose: boolean },
+): LiveRequestHandler {
+  const { originGuard, originGuardHeader, verbose } = options
+  const routingTable = buildHostRoutes(routeEntries)
+  const proxy = createProxyFetchHandler(
+    (host, pathname) => matchHostRoute(routingTable, host, pathname),
+    verbose,
+    undefined,
+    originGuardHeader ? { stripHeaders: [originGuardHeader] } : undefined,
+  )
+  return {
+    domains: routingTable.size,
+    handle: originGuard ? async (req, server) => originGuard(req) ?? proxy(req, server) : proxy,
+  }
+}
+
+/** Identifies a route's pool, so an untouched route keeps its health state. */
+function poolKey(option: ProxyOption): string {
+  return JSON.stringify([option.to, option.path, option.from, option.loadBalancer])
+}
+
+/**
+ * Make a listening shared gateway reloadable. `certificates` reads the set the
+ * listener serves now, or `null` when it does not serve real certificates and
+ * so cannot vouch for a new host.
+ */
+function createGatewayHandle(gateway: {
+  options: ResolvedProxyOptions
+  proxyOptions: ProxyOption[]
+  routeEntries: RouteEntry[]
+  live: LiveRequestHandler
+  certificates: (() => SniTlsEntry[]) | null
+  onCommit?: (options: ResolvedProxyOptions, routeEntries: RouteEntry[]) => void
+}): GatewayHandle {
+  const generation = cleanupGeneration
+  let current = gateway.options
+  // Entries are built one per option, in order.
+  let pools = new Map<string, UpstreamPool>()
+  gateway.routeEntries.forEach((entry, index) => {
+    if (entry.route.upstreamPool)
+      pools.set(poolKey(gateway.proxyOptions[index]), entry.route.upstreamPool)
+  })
+
+  async function reload(options: ProxyOptions): Promise<GatewayReloadResult> {
+    const next = resolveProxyOptions(options)
+    const verbose = getVerbose(next)
+    const reason = listenerChange(current, next)
+    if (reason)
+      return { status: 'restart', reason }
+    if (next.localCa)
+      resolveLocalCaConfig(next.localCa, next.onDemandTls)
+
+    if (next.https !== false) {
+      if (!gateway.certificates)
+        return { status: 'restart', reason: 'the gateway is not serving real certificates yet' }
+      const needed = (await loadGatewayCertificates(next, verbose)).entries
+      const missing = missingCertificate(gateway.certificates(), needed)
+      if (missing)
+        return { status: 'restart', reason: `new certificate for ${missing}` }
+    }
+
+    // Prepare everything that can fail before touching what is serving. New
+    // pools only start probing once the configuration using them is live.
+    const nextPools = new Map<string, UpstreamPool>()
+    const originGuard = next.originGuard ? createOriginGuard(next.originGuard) : null
+    const routeEntries = await collectRouteEntries(expandProxyOptions(next, verbose), isHostsManagementEnabled(next), verbose, (option, fallbackHost) => {
+      const key = poolKey(option)
+      const pool = nextPools.get(key) ?? pools.get(key) ?? createUpstreamPool(option.from ?? fallbackHost, option.loadBalancer)
+      nextPools.set(key, pool)
+      return pool
+    })
+    const handler = buildRequestHandler(routeEntries, { originGuard, originGuardHeader: next.originGuard?.header, verbose })
+    if (isCleaningUp || cleanupGeneration !== generation)
+      throw new Error('the gateway is shutting down')
+
+    // Synchronous from here, so no request can see half a configuration.
+    // Requests already in flight finish against the route they started with.
+    gateway.live.handle = handler.handle
+    gateway.live.domains = handler.domains
+    gateway.onCommit?.(next, routeEntries)
+    const kept = new Set(nextPools.values())
+    for (const pool of pools.values()) {
+      if (kept.has(pool))
+        continue
+      stopHealthChecks(pool)
+      activeUpstreamPools.delete(pool)
+    }
+    for (const pool of kept) {
+      startHealthChecks(pool)
+      activeUpstreamPools.add(pool)
+    }
+    pools = nextPools
+    current = next
+    debugLog('proxies', `Reloaded ${handler.domains} domains without closing the listener`, verbose)
+    return { status: 'applied' }
+  }
+
+  let queue: Promise<unknown> = Promise.resolve()
+  return {
+    reload(options) {
+      const run = queue.then(() => reload(options))
+      queue = run.catch(() => {})
+      return run
+    },
   }
 }
 
@@ -1625,7 +1792,8 @@ export async function collectRouteEntries(
   proxyOptions: ProxyOption[],
   hostsEnabled: boolean,
   verbose: boolean,
-): Promise<Array<{ host: string, path?: string, route: ProxyRoute }>> {
+  poolFor: (option: ProxyOption, fallbackHost: string) => UpstreamPool = startUpstreamPool,
+): Promise<RouteEntry[]> {
   const routeEntries: Array<{ host: string, path?: string, route: ProxyRoute }> = []
   const seenDomains = new Set<string>()
 
@@ -1665,9 +1833,7 @@ export async function collectRouteEntries(
       // Always build an `upstreamPool` (even for a plain single-string `from`)
       // so route dispatch has one selection/health-tracking code path — see
       // `pickUpstream`/`resolveTarget` in proxy-handler.ts.
-      const pool = createUpstreamPool(option.from ?? fromUrl.host, option.loadBalancer)
-      startHealthChecks(pool)
-      activeUpstreamPools.add(pool)
+      const pool = poolFor(option, fromUrl.host)
       routeEntries.push({
         host: domain,
         path: routePath,
@@ -1762,19 +1928,12 @@ export function createSharedProxyServer(opts: {
   originGuard: ReturnType<typeof createOriginGuard> | null
   /** Optional shared-secret header name to strip before forwarding to upstreams. */
   originGuardHeader?: string
+  /** Replaceable request handler. Built from the routes above when omitted. */
+  live?: LiveRequestHandler
   verbose: boolean
 }): ReturnType<typeof Bun.serve> | null {
   const { routeEntries, listenPort, sslConfig, defaultTls, maxTlsContexts, originGuard, originGuardHeader, verbose } = opts
-  const routingTable = buildHostRoutes(routeEntries)
-  const baseFetchHandler = createProxyFetchHandler(
-    (host, pathname) => matchHostRoute(routingTable, host, pathname),
-    verbose,
-    undefined,
-    originGuardHeader ? { stripHeaders: [originGuardHeader] } : undefined,
-  )
-  const sharedFetchHandler = originGuard
-    ? (req: Request, server: ProxyServerLike) => originGuard(req) ?? baseFetchHandler(req, server)
-    : baseFetchHandler
+  const live = opts.live ?? buildRequestHandler(routeEntries, { originGuard, originGuardHeader, verbose })
   const sharedWsHandler = createProxyWebSocketHandler(verbose)
 
   try {
@@ -1810,7 +1969,7 @@ export function createSharedProxyServer(opts: {
       // Opt-in (RPX_HTTP2): h2 over ALPN beside HTTP/1.1. See shouldServeHttp2().
       ...http2ServeOptions(sslConfig),
       fetch(req: Request, server: unknown) {
-        return sharedFetchHandler(req, server as ProxyServerLike)
+        return live.handle(req, server as ProxyServerLike)
       },
       websocket: sharedWsHandler,
       error(err: Error) {
@@ -1820,7 +1979,7 @@ export function createSharedProxyServer(opts: {
     })
 
     activeServers.add(bunServer as unknown as http.Server)
-    debugLog('proxies', `Shared ${sslConfig ? 'HTTPS' : 'HTTP'} proxy listening on port ${listenPort} for ${routingTable.size} domains`, verbose)
+    debugLog('proxies', `Shared ${sslConfig ? 'HTTPS' : 'HTTP'} proxy listening on port ${listenPort} for ${live.domains} domains`, verbose)
     return bunServer
   }
   catch (err) {

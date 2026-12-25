@@ -34,6 +34,20 @@ startProxies({
 })
 ```
 
+When all routes share one listener, it resolves to a handle that can take a new
+configuration without closing that listener. Otherwise it resolves to `null`.
+
+```ts
+const gateway = await startProxies(options)
+const result = await gateway?.reload(nextOptions)
+```
+
+`{ status: 'applied' }` means the new routes are serving. Requests already in
+flight finish against the route they started with. `{ status: 'restart', reason }`
+means nothing changed because only a new process can serve the configuration, for
+example when it needs a certificate the listener has not loaded. An invalid
+configuration rejects, and the current routes keep serving.
+
 ### `startGateway(options)`
 
 Starts a production gateway: reads every `*.json` fragment under `sitesDir`,

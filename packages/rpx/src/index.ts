@@ -264,6 +264,7 @@ export type { DaemonRunnerOptions, DaemonRunnerProxy } from './daemon-runner'
 export { cleanup } from './start'
 
 export { startProxies, startProxy, startServer } from './start'
+export type { GatewayHandle, GatewayReloadResult } from './gateway-reload'
 
 export * from './types'
 

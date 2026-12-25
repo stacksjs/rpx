@@ -156,7 +156,7 @@ function parseCertWindow(certPem: string): { notAfter: number, renewAt: number }
  * both the reactive `:80` path and programmatic pre-warming.
  */
 export class OnDemandCertManager {
-  private readonly config: OnDemandTlsConfig
+  private config: OnDemandTlsConfig
   private readonly certsDir: string
   private readonly onCertAdded?: (entries: SniTlsEntry[]) => void | Promise<void>
   private readonly http01Store: Http01Store
@@ -193,6 +193,19 @@ export class OnDemandCertManager {
         if (win !== null)
           this.certExpiry.set(serverName, win)
       }
+    }
+  }
+
+  /**
+   * Replace which hosts may be issued a certificate. Remembered refusals were
+   * decided by the old policy, so they are forgotten; failed issuances keep
+   * their back-off, which protects the ACME rate limit.
+   */
+  updatePolicy(policy: Pick<OnDemandTlsConfig, 'allowedSuffixes' | 'ask'>): void {
+    this.config = { ...this.config, allowedSuffixes: policy.allowedSuffixes, ask: policy.ask }
+    for (const [host, entry] of this.negativeCache) {
+      if (entry.refused)
+        this.negativeCache.delete(host)
     }
   }
 

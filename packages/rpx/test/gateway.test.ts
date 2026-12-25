@@ -381,7 +381,7 @@ describe('resolveGatewayOptions', () => {
 describe('startGateway', () => {
   it('hands the merged options to startProxies', async () => {
     await writeFragments()
-    const startSpy = spyOn(Start, 'startProxies').mockImplementation(async () => {})
+    const startSpy = spyOn(Start, 'startProxies').mockImplementation(async () => null)
     startSpy.mockClear()
     try {
       await startGateway({ sitesDir, https: false, httpPort: 8081, verbose: false })
