@@ -260,7 +260,7 @@ const config: ProxyOptions = {
         dir: '/srv/docs/dist',
         cleanUrls: true, // /about.html -> 301 /about
         pathRewriteStyle: 'directory', // /about -> about/index.html ('flat' -> about.html)
-        maxAge: 3600, // Cache-Control: public, max-age=3600
+        maxAge: 3600, // Cache-Control: public, max-age=3600 (hashed files get a year, see below)
       },
     },
 
@@ -273,6 +273,46 @@ const config: ProxyOptions = {
 
 `static` also accepts a bare string shorthand for the directory:
 `{ to: 'site.example.com', static: '/srv/site' }`.
+
+#### How static files are cached
+
+Each file gets one of two `Cache-Control` values:
+
+| File | `Cache-Control` |
+|---|---|
+| Name carries a content hash (`app.3b6e38bf.js`) | `public, max-age=31536000, immutable` |
+| Everything else, HTML included | `public, max-age=<maxAge>`, or `no-cache` when `maxAge` is `0` (the default) |
+
+`no-cache` lets a browser keep its copy but makes it revalidate on every use, so
+a redeploy shows up at once. A hashed file never needs that: new content gets a
+new name, so it is safe to keep for a year.
+
+A name counts as hashed when it holds a run of lower-case hex characters with at
+least one digit and one letter, either:
+
+- 16 or more characters, set off by `.` or `-` (or starting the name):
+  `modules.8f7da24a224231bd.js`, `main-0a1b2c3d4e5f6071.js`,
+  `logo.stx-0f3a9c1d2b4e5f60.svg`, `social-20e2b1dc-fe6fcbc823ccc340-960.webp`
+- 8 to 15 characters, after a `.` and right before the extension:
+  `runtime.74fd0096.js`, `site.1b80b60bb64c.css`
+
+The test is strict on purpose, because a wrong match pins a file that can change
+in browsers for a year. `report-20261208.pdf` (digits only), `menu-cafe2024.pdf`
+(short, after a dash), a UUID and `photo-1522202176988-66273c2fd55f.jpg` (a
+12-character id) are all left on the route default. `.html` never qualifies.
+
+Hashes that are not hex are not recognised: Bun's bundler (`index-14z59p7m.js`),
+esbuild (`chunk-K7QZ3M2A.js`) and Vite or Rollup (`index-BSbC0ByJ.js`) write
+eight characters from a wider alphabet, which a plain name such as
+`og-1200x630.png` also fits. Those files follow `maxAge`. To have them cached
+for a year, emit hex hashes with a dot, or set a `maxAge` for the route.
+
+Set `immutable: false` on a route whose directory holds files that look hashed
+but are edited in place:
+
+```ts
+{ to: 'files.example.com', static: { dir: '/srv/files', immutable: false } }
+```
 
 ### Wildcard host routing
 
