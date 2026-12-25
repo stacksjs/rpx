@@ -17,6 +17,7 @@ import { addHosts, checkHosts, removeHosts } from './hosts'
 import { checkExistingCertificates, cleanupCertificates, generateCertificate, httpsConfig, loadSSLConfig } from './https'
 import { resolveImgx } from './imgx'
 import { resolveScan } from './scan'
+import { resolveTrustedProxies } from './trusted-proxies'
 import { createUpstreamPool, primaryUpstreamUrl, startHealthChecks, stopHealthChecks } from './load-balancer'
 import type { UpstreamPool } from './load-balancer'
 import { DefaultPortManager, findAvailablePort, isPortInUse } from './port-manager'
@@ -508,12 +509,14 @@ async function createProxyServer(
     pathRewrites?: import('./types').PathRewrite[]
     static?: string | import('./types').StaticRouteConfig
     redirect?: string | import('./redirect').RedirectRouteConfig
+    trustedProxies?: ProxyOption['trustedProxies']
   },
 ): Promise<void> {
   debugLog('proxy', `Creating proxy server ${from} -> ${to} with cleanUrls: ${cleanUrls}`, verbose)
 
   const basePath = normalizePathPrefix(extra?.path)
   const resolvedCleanUrls = cleanUrls || false
+  const trustedProxies = resolveTrustedProxies(extra?.trustedProxies)
   let pool: UpstreamPool | null = null
   let route: ProxyRoute
 
@@ -547,6 +550,7 @@ async function createProxyServer(
       pathRewrites: extra?.pathRewrites,
       basePath,
       auth,
+      trustedProxies,
     }
   }
 
@@ -693,6 +697,7 @@ export async function setupProxy(options: ProxySetupOptions): Promise<void> {
           pathRewrites: options.pathRewrites,
           static: options.static,
           redirect: options.redirect,
+          trustedProxies: options.trustedProxies,
         },
       )
     }
@@ -848,6 +853,7 @@ export function startProxy(options: ProxyOption): void {
         changeOrigin: mergedOptions.changeOrigin,
         imgx: mergedOptions.imgx,
         scan: mergedOptions.scan,
+        trustedProxies: mergedOptions.trustedProxies,
         auth: mergedOptions.auth,
         static: mergedOptions.static,
         redirect: mergedOptions.redirect,
@@ -918,6 +924,7 @@ export function startProxy(options: ProxyOption): void {
     changeOrigin: mergedOptions.changeOrigin,
     imgx: mergedOptions.imgx,
     scan: mergedOptions.scan,
+    trustedProxies: mergedOptions.trustedProxies,
     auth: mergedOptions.auth,
     start: mergedOptions.start,
     static: mergedOptions.static,
@@ -1060,6 +1067,7 @@ function expandProxyOptions(mergedOptions: ResolvedProxyOptions, verbose: boolea
         changeOrigin: proxy.changeOrigin ?? mergedOptions.changeOrigin,
         imgx: proxy.imgx ?? mergedOptions.imgx,
         scan: proxy.scan ?? mergedOptions.scan,
+        trustedProxies: proxy.trustedProxies ?? mergedOptions.trustedProxies,
         verbose,
         _cachedSSLConfig: mergedOptions._cachedSSLConfig,
       } as ProxyOption))
@@ -1080,6 +1088,7 @@ function expandProxyOptions(mergedOptions: ResolvedProxyOptions, verbose: boolea
         changeOrigin: mergedOptions.changeOrigin,
         imgx: mergedOptions.imgx,
         scan: mergedOptions.scan,
+        trustedProxies: mergedOptions.trustedProxies,
         auth: 'auth' in mergedOptions ? mergedOptions.auth : undefined,
         verbose,
         _cachedSSLConfig: mergedOptions._cachedSSLConfig,
@@ -1130,6 +1139,7 @@ export async function startProxies(options?: ProxyOptions): Promise<GatewayHandl
           changeOrigin: p.changeOrigin ?? mergedOptions.changeOrigin,
           imgx: p.imgx ?? mergedOptions.imgx,
           scan: p.scan ?? mergedOptions.scan,
+          trustedProxies: p.trustedProxies ?? mergedOptions.trustedProxies,
           auth: p.auth ?? mergedOptions.auth,
           static: p.static,
           redirect: p.redirect,
@@ -1145,6 +1155,7 @@ export async function startProxies(options?: ProxyOptions): Promise<GatewayHandl
           changeOrigin: mergedOptions.changeOrigin,
           imgx: mergedOptions.imgx,
           scan: mergedOptions.scan,
+          trustedProxies: mergedOptions.trustedProxies,
           auth: mergedOptions.auth,
           static: mergedOptions.static,
           redirect: mergedOptions.redirect,
@@ -1634,6 +1645,7 @@ export async function startProxies(options?: ProxyOptions): Promise<GatewayHandl
           changeOrigin: option.changeOrigin || false,
           imgx: option.imgx,
           scan: option.scan,
+          trustedProxies: option.trustedProxies,
           loadBalancer: option.loadBalancer,
           auth: option.auth,
           path: option.path,
@@ -1806,6 +1818,7 @@ export async function collectRouteEntries(
     const auth = resolveAuth(option.auth)
     const imgx = resolveImgx(option.imgx)
     const scan = resolveScan(option.scan)
+    const trustedProxies = resolveTrustedProxies(option.trustedProxies)
 
     // Redirect route: answer with a Location (e.g. an alternate domain → its
     // canonical host). Takes precedence over proxy/static — no upstream needed.
@@ -1847,6 +1860,7 @@ export async function collectRouteEntries(
           pathRewrites: option.pathRewrites,
           basePath,
           auth,
+          trustedProxies,
         },
       })
       debugLog('proxies', `Route: ${domain}${routePath ?? ''} → ${fromUrl.host}${auth ? ' (auth)' : ''}`, verbose)

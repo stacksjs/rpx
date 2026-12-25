@@ -40,6 +40,7 @@ import type { UpstreamPool } from './load-balancer'
 import { createProxyFetchHandler, createProxyWebSocketHandler } from './proxy-handler'
 import { resolveImgx } from './imgx'
 import { resolveScan } from './scan'
+import { resolveTrustedProxies } from './trusted-proxies'
 import { readAcmeChallenge } from './acme-challenge'
 import { matchesWildcard, reactiveIssuanceAllowed } from './host-match'
 import { buildHostRoutes, matchHostList, matchHostRoute, normalizePathPrefix } from './host-routes'
@@ -333,6 +334,7 @@ export function entryToRoute(
   const cleanUrls = entry.cleanUrls ?? false
   const basePath = normalizePathPrefix(entry.path)
   const auth = resolveAuth(entry.auth)
+  const trustedProxies = resolveTrustedProxies(entry.trustedProxies)
   if (entry.redirect) {
     return {
       redirect: resolveRedirect(entry.redirect),
@@ -378,6 +380,7 @@ export function entryToRoute(
     pathRewrites: entry.pathRewrites,
     basePath,
     auth,
+    trustedProxies,
   }
 }
 

@@ -1097,7 +1097,8 @@ export interface PoolRequest {
   /** Scheme received from the client (`'https'` or `'http'`). Defaults to `'https'`. */
   forwardedProto?: 'http' | 'https'
   /**
-   * The socket's peer address, forwarded as `x-forwarded-for` / `x-real-ip`.
+   * The socket's peer address, forwarded as `x-forwarded-for` / `x-real-ip`,
+   * or the client address a trusted proxy names (see `trustedProxies`).
    * Defaults to loopback when the caller cannot name one, which is what every
    * request unconditionally sent before this was threaded through.
    */

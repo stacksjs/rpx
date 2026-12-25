@@ -16,6 +16,7 @@
  */
 import type { BasicAuthConfig, ImgxOptions, LoadBalancerConfig, PathRewrite, ProxyFrom, StaticRouteConfig } from './types'
 import type { RedirectRouteConfig } from './redirect'
+import type { TrustedProxiesConfig } from './trusted-proxies'
 import { randomUUID } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as fsp from 'node:fs/promises'
@@ -56,6 +57,8 @@ export interface RegistryEntry {
   imgx?: boolean | ImgxOptions
   /** Per-route request body malware scanning options. */
   scan?: boolean | import('./scan').ScanOptions
+  /** Proxies allowed to name the client in a header; see {@link TrustedProxiesConfig}. */
+  trustedProxies?: TrustedProxiesConfig | false
   /** Serve a local directory for this route instead of proxying. */
   static?: string | StaticRouteConfig
   /** Answer with an HTTP redirect instead of proxying or serving files. */
@@ -321,6 +324,7 @@ export function watchRegistry(
           changeOrigin: entry.changeOrigin,
           imgx: entry.imgx,
           scan: entry.scan,
+          trustedProxies: entry.trustedProxies,
           static: entry.static,
           redirect: entry.redirect,
           auth: entry.auth,

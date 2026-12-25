@@ -20,6 +20,7 @@ import type { ResolvedScanOptions } from './scan'
 import type { UpstreamPool, UpstreamState } from './load-balancer'
 import type { ResolvedRedirect } from './redirect'
 import type { ResolvedStaticRoute } from './static-files'
+import type { ResolvedTrustedProxies } from './trusted-proxies'
 import type { PathRewrite } from './types'
 import { enforceBasicAuthAsync } from './auth'
 import { canonicalizeRoutePath, forwardablePath } from './host-routes'
@@ -37,6 +38,7 @@ import {
 import { buildRedirectLocation } from './redirect'
 import { scanRequestBody } from './scan'
 import { serveStaticFile } from './static-files'
+import { trustedClientAddress } from './trusted-proxies'
 import { debugLog, resolvePathRewrite } from './utils'
 
 export interface ProxyRoute {
@@ -102,6 +104,11 @@ export interface ProxyRoute {
    * WebSocket, or proxy handling so every transport is protected.
    */
   auth?: ResolvedAuth
+  /**
+   * Upstream proxies (a CDN) allowed to name the client in a header. When
+   * unset, the socket's peer is the client.
+   */
+  trustedProxies?: ResolvedTrustedProxies
 }
 
 /**
@@ -152,7 +159,9 @@ export interface ProxyServer {
 const UNKNOWN_PEER = '127.0.0.1'
 
 /**
- * The address to forward as `x-forwarded-for`.
+ * The address of the socket's peer, forwarded as `x-forwarded-for` unless the
+ * route's {@link ProxyRoute.trustedProxies} lets that peer name the client.
+ * `undefined` when there is no peer to name (see {@link UNKNOWN_PEER}).
  *
  * This was a hardcoded `'127.0.0.1'` on all three forwarding paths from the
  * original gateway commit onward, so every request reached its upstream
@@ -166,22 +175,22 @@ const UNKNOWN_PEER = '127.0.0.1'
  * edge proxy. We do NOT append to a client-supplied chain — rpx terminates TLS
  * and is the first hop, so there is no trusted chain to extend.
  */
-function peerAddress(req: Request, server?: ProxyServer): string {
+function peerAddress(req: Request, server?: ProxyServer): string | undefined {
   let address: string | undefined
   try {
     address = server?.requestIP?.(req)?.address
   }
   catch {
-    return UNKNOWN_PEER
+    return undefined
   }
   if (!address)
-    return UNKNOWN_PEER
+    return undefined
   // The pooled path writes this straight into a serialized HTTP head, so a CR or
   // LF in it would inject headers. A socket address cannot contain one, which is
   // exactly why this check is cheap enough to keep: it costs nothing and it means
   // the raw-string concatenation downstream is safe by construction rather than
   // by assumption about a Bun internal.
-  return /^[0-9a-f.:]{1,45}$/i.test(address) ? address : UNKNOWN_PEER
+  return /^[0-9a-f.:]{1,45}$/i.test(address) ? address : undefined
 }
 
 /** Data attached to an upgraded client socket so the ws handler can dial upstream. */
@@ -907,9 +916,15 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
     }
 
     // Deferred until we actually proxy or upgrade — skips requestIP + regex on 404/static/redirect/401.
-    const clientIp = peerAddress(req, server)
+    const peer = peerAddress(req, server)
+    const namedClient = route.trustedProxies && trustedClientAddress(req.headers, peer, route.trustedProxies)
+    const clientIp = namedClient ?? peer ?? UNKNOWN_PEER
     const forwardedProto: 'http' | 'https' = req.url.startsWith('http://') ? 'http' : 'https'
-    const stripForRoute = route.auth ? [...extraStripHeaders, 'authorization'] : extraStripHeaders
+    const authStripHeaders = route.auth ? [...extraStripHeaders, 'authorization'] : extraStripHeaders
+    // A client address nobody vouches for must not reach the upstream either.
+    const stripForRoute = route.trustedProxies && !namedClient
+      ? [...authStripHeaders, route.trustedProxies.header]
+      : authStripHeaders
     const stripSet = stripForRoute.length > 0 ? new Set(stripForRoute) : null
 
     // WebSocket upgrade: require GET + Upgrade: websocket (and Connection: upgrade if Connection is present).

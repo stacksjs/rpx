@@ -1,6 +1,7 @@
 import type { TlsConfig, TlsOption } from '@stacksjs/tlsx'
 import type { OriginGuardOptions } from './origin-guard'
 import type { RedirectRouteConfig } from './redirect'
+import type { TrustedProxiesConfig } from './trusted-proxies'
 
 export interface StartOptions {
   command: string
@@ -176,6 +177,13 @@ export interface BaseProxyConfig {
    * from `to` if omitted. Must match `/^[a-zA-Z0-9._-]+$/` and be ≤128 chars.
    */
   id?: string
+  /**
+   * CDN or proxy ranges allowed to name the client in a header, so the upstream
+   * sees the visitor instead of the CDN. In a multi-proxy config this overrides
+   * the top-level value, and `false` turns it off for one proxy. Default: unset,
+   * the socket's peer is the client. See {@link TrustedProxiesConfig}.
+   */
+  trustedProxies?: TrustedProxiesConfig | false
 }
 
 export type BaseProxyOptions = Partial<BaseProxyConfig>
@@ -549,6 +557,8 @@ export interface SharedProxyConfig {
    * bypass the CDN. See {@link createOriginGuard}.
    */
   originGuard?: OriginGuardOptions
+  /** Default for every proxy; see {@link BaseProxyConfig.trustedProxies}. */
+  trustedProxies?: TrustedProxiesConfig | false
 }
 
 export type SharedProxyOptions = Partial<SharedProxyConfig>

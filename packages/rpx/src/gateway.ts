@@ -22,15 +22,21 @@
  *  - the first `acmeChallengeWebroot` wins;
  *  - the first origin-guard header + secret wins; hosts are unioned only from
  *    fragments that agree on both (a disagreeing tenant's hosts stay
- *    unguarded rather than rejecting all of its traffic).
+ *    unguarded rather than rejecting all of its traffic);
+ *  - `trustedProxies` stays with the fragment that declares it: it applies to
+ *    that fragment's routes only (a route's own value wins), so one tenant's
+ *    CDN is never trusted on another tenant's behalf. An invalid one is
+ *    reported and ignored, which forwards the socket's peer.
  */
 import type { LocalCaConfig, OnDemandTlsConfig, ProductionTlsConfig, ProxyOptions, ResolvedProxyOptions } from './types'
 import type { OriginGuardOptions } from './origin-guard'
+import type { TrustedProxiesConfig } from './trusted-proxies'
 import { readdir, readFile } from 'node:fs/promises'
 import * as path from 'node:path'
 import * as process from 'node:process'
 import { normalizePathPrefix } from './host-routes'
 import { startProxies } from './start'
+import { resolveTrustedProxies } from './trusted-proxies'
 import { debugLog } from './utils'
 
 /** Default directory on the box that holds real per-domain TLS certs. */
@@ -53,6 +59,8 @@ export interface GatewayFragment {
   onDemandTls?: Partial<OnDemandTlsConfig> & { staging?: boolean }
   acmeChallengeWebroot?: string
   originGuard?: Partial<OriginGuardOptions>
+  /** Default for this fragment's own routes. */
+  trustedProxies?: TrustedProxiesConfig | false
   [key: string]: unknown
 }
 
@@ -174,7 +182,18 @@ export function mergeGatewayFragments(
   let guard: { header: string, value: string } | undefined
   let anyProduction = false
 
+  const usableTrustedProxies = (config: GatewayRoute['trustedProxies'], where: string): GatewayRoute['trustedProxies'] => {
+    try {
+      return resolveTrustedProxies(config) ? config : undefined
+    }
+    catch (err) {
+      warn(`${where} ignored, so its upstreams see the connecting address: ${(err as Error).message}`)
+      return undefined
+    }
+  }
+
   for (const { file, fragment } of fragments) {
+    const fragmentTrust = usableTrustedProxies(fragment.trustedProxies, `trustedProxies in ${file}`)
     for (const route of Array.isArray(fragment.proxies) ? fragment.proxies : []) {
       if (!route || typeof route !== 'object' || Array.isArray(route)) {
         warn(`invalid non-object route entry in ${file} ignored`)
@@ -200,7 +219,10 @@ export function mergeGatewayFragments(
       if (idKey)
         seenIds.set(idKey, file)
       seenTargets.set(targetKey, file)
-      proxies.push(route)
+      const trustedProxies = route.trustedProxies === undefined
+        ? fragmentTrust
+        : usableTrustedProxies(route.trustedProxies, `trustedProxies of ${normHost} in ${file}`)
+      proxies.push(trustedProxies === route.trustedProxies ? route : { ...route, trustedProxies })
     }
 
     const od = fragment.onDemandTls

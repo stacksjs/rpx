@@ -12,6 +12,7 @@
  */
 import type { BasicAuthConfig, ImgxOptions, LoadBalancerConfig, PathRewrite, ProxyFrom, StaticRouteConfig } from './types'
 import type { RedirectRouteConfig } from './redirect'
+import type { TrustedProxiesConfig } from './trusted-proxies'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import * as process from 'node:process'
@@ -41,6 +42,8 @@ export interface DaemonRunnerProxy {
   imgx?: boolean | ImgxOptions
   /** Per-route request body malware scanning options. */
   scan?: boolean | import('./scan').ScanOptions
+  /** Proxies allowed to name the client in a header; see {@link TrustedProxiesConfig}. */
+  trustedProxies?: TrustedProxiesConfig | false
   /** Optional HTTP Basic auth gate for this route. */
   auth?: BasicAuthConfig
   pathRewrites?: PathRewrite[]
@@ -132,6 +135,7 @@ export async function runViaDaemon(opts: DaemonRunnerOptions): Promise<void> {
         changeOrigin: p.changeOrigin,
         imgx: p.imgx,
         scan: p.scan,
+        trustedProxies: p.trustedProxies,
         auth: p.auth,
         pathRewrites: p.pathRewrites,
         static: p.static,

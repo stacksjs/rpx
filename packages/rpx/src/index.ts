@@ -175,6 +175,9 @@ export { isWildcardPattern, matchesWildcard, matchHost } from './host-match'
 export { createOriginGuard } from './origin-guard'
 export type { OriginGuard, OriginGuardOptions } from './origin-guard'
 
+export { resolveTrustedProxies } from './trusted-proxies'
+export type { ResolvedTrustedProxies, TrustedProxiesConfig } from './trusted-proxies'
+
 export { enforceBasicAuth, enforceBasicAuthAsync, parseHtpasswd, resolveAuth } from './auth'
 export type { ResolvedAuth } from './auth'
 

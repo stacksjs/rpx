@@ -258,6 +258,47 @@ it dropped. On a small board pair it with `RPX_WORKERS=1` and
 instance co-binding the port. See the
 [low-memory setting](/advanced/configuration#low-memory-setting).
 
+### `trustedProxies`
+
+rpx tells every upstream who connected, in `X-Forwarded-For` and `X-Real-IP`.
+That is the address at the other end of the socket, and whatever the client
+wrote in those headers is discarded. Behind a CDN, the other end of the socket
+is the CDN, so every visitor looks the same to the upstream. `trustedProxies`
+names the CDN's address ranges and the header it puts the visitor's address in:
+
+```ts
+const config: MultiProxyConfig = {
+  trustedProxies: {
+    header: 'CF-Connecting-IP',
+    ranges: ['173.245.48.0/20', '2400:cb00::/32'], // ...and the rest of Cloudflare's list
+  },
+  proxies: [
+    { from: 'localhost:3000', to: 'api.example.com' }, // inherits it
+    { from: 'localhost:3001', to: 'direct.example.com', trustedProxies: false }, // not behind the CDN
+  ],
+}
+```
+
+| The connection comes from | The header holds | The upstream sees |
+| --- | --- | --- |
+| a listed range | one IP address | that address |
+| a listed range | nothing, a list, or anything else | the connecting address, without the header |
+| anywhere else | anything | the connecting address, without the header |
+
+This applies to HTTP requests and WebSocket upgrades alike. Leave it unset
+(the default) and the connecting address is always what is forwarded.
+
+- `ranges` takes IPv4 and IPv6 addresses and CIDR ranges. List only addresses
+  the CDN controls: anyone who can connect from a listed range can claim to be
+  any visitor. Cloudflare publishes its ranges at
+  [cloudflare.com/ips](https://www.cloudflare.com/ips/) and changes them now and
+  then. A connection from a range missing here is forwarded as the CDN's address.
+- `header` must be one the CDN overwrites on every request and that holds a
+  single address. `X-Forwarded-For` is a poor choice, because most CDNs append
+  to whatever the client sent.
+- An invalid range or header name is an error at startup, not a warning. Only a
+  gateway fragment is treated differently, see [merge rules](#merge-rules).
+
 ## Gateway mode
 
 `rpx gateway` is the production entry point. It reads every per-app fragment
@@ -325,6 +366,11 @@ merged routes' hosts. The first `acmeChallengeWebroot` wins. The first
 origin-guard header and secret win, and hosts are unioned only from fragments
 that agree on both, so a tenant whose secret disagrees stays unguarded rather
 than rejecting all of its own traffic.
+
+[`trustedProxies`](#trustedproxies) is not merged. On a fragment it is the
+default for that fragment's own routes, and a route can carry its own, so one
+tenant's CDN is never trusted for another tenant's hosts. An invalid value is
+reported and ignored, and those routes forward the connecting address.
 
 ### From code
 

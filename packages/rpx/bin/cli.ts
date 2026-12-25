@@ -157,6 +157,7 @@ cli
       verbose: options.verbose ?? userConfig.verbose ?? false,
       changeOrigin: options.changeOrigin ?? userConfig.changeOrigin ?? false,
       imgx: options.imgx ?? userConfig.imgx ?? false,
+      trustedProxies: userConfig.trustedProxies,
       singlePortMode: options.singlePortMode ?? userConfig.singlePortMode ?? false,
       httpPort: httpPort ?? userConfig.httpPort,
       httpsPort: httpsPort ?? userConfig.httpsPort,
